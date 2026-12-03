@@ -1,0 +1,2 @@
+// stealth_full.c —— 完整版（含 filldir64 hook），等 v1 验证后再启用
+// 注意：此文件不参与编译（makefile 只编 hello.o 和 stealth.o）
