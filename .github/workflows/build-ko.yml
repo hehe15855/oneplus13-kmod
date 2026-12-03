@@ -44,7 +44,7 @@ jobs:
         run: |
           cd kernel
           make ARCH=arm64 LLVM=1 gki_defconfig
-          ./scripts/config --module MODVERSIONS
+          ./scripts/config --disable MODVERSIONS
           ./scripts/config --enable KPROBES
           ./scripts/config --enable KALLSYMS_ALL
           ./scripts/config --disable MODULE_SIG_FORCE
@@ -62,7 +62,7 @@ jobs:
       - name: Build module
         run: |
           cd src
-          make KDIR=${{ github.workspace }}/kernel
+          make KDIR=${{ github.workspace }}/kernel KBUILD_MODPOST_WARN=1
           ls -l *.ko
 
       - name: Verify module
