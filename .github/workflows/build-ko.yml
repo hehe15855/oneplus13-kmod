@@ -5,7 +5,6 @@ on:
   push:
     paths:
       - 'src/**'
-      - 'config/**'
       - '.github/workflows/**'
 
 jobs:
@@ -28,8 +27,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev
-          clang --version || true
-          ld.lld --version || true
+          clang --version
+          ld.lld --version
 
       - name: Clone GKI kernel
         run: |
@@ -37,26 +36,24 @@ jobs:
             https://github.com/aosp-mirror/kernel_common.git kernel
           du -sh kernel
 
-      - name: Apply kernel config
+      - name: Configure kernel
         run: |
-          if [ -f config/config.gz ]; then
-            gunzip -c config/config.gz > kernel/.config
-          elif [ -f config/config ]; then
-            cp config/config kernel/.config
-          else
-            echo 'no config, use gki_defconfig'
-            make -C kernel ARCH=arm64 LLVM=1 gki_defconfig
-          fi
           cd kernel
+          make ARCH=arm64 LLVM=1 gki_defconfig
+          ./scripts/config --module MODVERSIONS
+          ./scripts/config --enable KPROBES
+          ./scripts/config --enable KALLSYMS_ALL
+          ./scripts/config --disable MODULE_SIG_FORCE
           make ARCH=arm64 LLVM=1 olddefconfig
-          grep -E 'CONFIG_MODULES=|CONFIG_MODVERSIONS=' .config || true
+          echo '--- key configs ---'
+          grep -E 'CONFIG_(MODULES|MODVERSIONS|MODULE_SIG|KPROBES|KALLSYMS)=' .config
 
       - name: Kernel prepare
         run: |
           cd kernel
           make -j$(nproc) ARCH=arm64 LLVM=1 prepare
-          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare || true
-          ls -l include/generated/autoconf.h
+          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare
+          ls -l include/generated/autoconf.h include/generated/asm-offsets.h
 
       - name: Build module
         run: |
@@ -64,15 +61,15 @@ jobs:
           make KDIR=${{ github.workspace }}/kernel
           ls -l *.ko
 
-      - name: Show module info
+      - name: Verify module
         run: |
           cd src
-          modinfo hello.ko || true
           file hello.ko
+          modinfo hello.ko || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hello-ko
+          name: kmod
           path: src/*.ko
           retention-days: 30
