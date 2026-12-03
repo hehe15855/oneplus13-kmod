@@ -71,7 +71,13 @@ jobs:
         run: |
           cd kernel
           make -j$(nproc) ARCH=arm64 LLVM=1 vmlinux
-          echo '--- Module.symvers ---'
+          echo '--- 检查符号表 ---'
+          ls -l vmlinux.symvers Module.symvers 2>/dev/null || true
+          # make vmlinux 生成的是 vmlinux.symvers，格式与 Module.symvers 相同
+          if [ -f vmlinux.symvers ] && [ ! -f Module.symvers ]; then
+            cp vmlinux.symvers Module.symvers
+          fi
+          echo '--- 最终 ---'
           ls -l Module.symvers
           echo "导出行数: $(wc -l < Module.symvers)"
 
