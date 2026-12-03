@@ -40,10 +40,18 @@ jobs:
             https://github.com/aosp-mirror/kernel_common.git kernel
           du -sh kernel
 
+      - name: Match device kernel version
+        run: |
+          cd kernel
+          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 89/' Makefile
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)' Makefile
+
       - name: Configure kernel
         run: |
           cd kernel
           make ARCH=arm64 LLVM=1 gki_defconfig
+          ./scripts/config --disable LOCALVERSION_AUTO
+          ./scripts/config --set-str LOCALVERSION "-android15-8-gf4dc45704e54-abogki446052083-4k"
           ./scripts/config --disable MODVERSIONS
           ./scripts/config --enable KPROBES
           ./scripts/config --enable KALLSYMS_ALL
@@ -69,7 +77,9 @@ jobs:
         run: |
           cd src
           file hello.ko
-          modinfo hello.ko || true
+          echo '--- vermagic ---'
+          readelf -p .modinfo hello.ko | grep vermagic
+          echo '--- 目标应是 6.6.89-android15-8-... ---'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
