@@ -10,7 +10,6 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/utsrelease.h>
 
 #define MAX_HIDE 16
 
@@ -134,7 +133,7 @@ static int __init stealth_init(void)
     char *p, *tok;
     int i, ret;
 
-    pr_info("stealth: 初始化，目标内核 %s\n", UTS_RELEASE);
+    pr_info("stealth: 初始化\n");
 
     /* 解析名字列表 */
     p = kstrdup(hide_names, GFP_KERNEL);
