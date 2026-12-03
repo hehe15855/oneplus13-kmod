@@ -26,9 +26,13 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev
-          clang --version
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            clang lld llvm
+          echo '--- toolchain ---'
+          clang --version | head -1
           ld.lld --version
+          llvm-ar --version | head -1
+          which clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip
 
       - name: Clone GKI kernel
         run: |
