@@ -1,0 +1,78 @@
+name: Build Kernel Module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - 'config/**'
+      - '.github/workflows/**'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner
+        run: |
+          uname -a
+          nproc
+          free -h
+          df -h /
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev
+          clang --version || true
+          ld.lld --version || true
+
+      - name: Clone GKI kernel
+        run: |
+          git clone --depth 1 -b android15-6.6 \
+            https://github.com/aosp-mirror/kernel_common.git kernel
+          du -sh kernel
+
+      - name: Apply kernel config
+        run: |
+          if [ -f config/config.gz ]; then
+            gunzip -c config/config.gz > kernel/.config
+          elif [ -f config/config ]; then
+            cp config/config kernel/.config
+          else
+            echo 'no config, use gki_defconfig'
+            make -C kernel ARCH=arm64 LLVM=1 gki_defconfig
+          fi
+          cd kernel
+          make ARCH=arm64 LLVM=1 olddefconfig
+          grep -E 'CONFIG_MODULES=|CONFIG_MODVERSIONS=' .config || true
+
+      - name: Kernel prepare
+        run: |
+          cd kernel
+          make -j$(nproc) ARCH=arm64 LLVM=1 prepare
+          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare || true
+          ls -l include/generated/autoconf.h
+
+      - name: Build module
+        run: |
+          cd src
+          make KDIR=${{ github.workspace }}/kernel
+          ls -l *.ko
+
+      - name: Show module info
+        run: |
+          cd src
+          modinfo hello.ko || true
+          file hello.ko
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hello-ko
+          path: src/*.ko
+          retention-days: 30
