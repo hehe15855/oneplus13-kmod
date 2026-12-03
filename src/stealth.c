@@ -10,6 +10,7 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/utsrelease.h>
 
 #define MAX_HIDE 16
 

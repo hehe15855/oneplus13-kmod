@@ -1,6 +1,7 @@
 // 最小内核模块：只打印，不碰任何内核结构
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/utsrelease.h>
 
 static int __init hello_init(void) {
     pr_info("hello: loaded, kernel %s\n", UTS_RELEASE);
