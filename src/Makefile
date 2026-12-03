@@ -1,4 +1,4 @@
-obj-m := hello.o
+obj-m := hello.o stealth.o
 
 KDIR ?= $(CURDIR)/../kernel
 PWD := $(shell pwd)
