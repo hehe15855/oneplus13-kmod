@@ -67,10 +67,18 @@ jobs:
           make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare
           ls -l include/generated/autoconf.h include/generated/asm-offsets.h
 
+      - name: Build kernel to generate Module.symvers
+        run: |
+          cd kernel
+          make -j$(nproc) ARCH=arm64 LLVM=1 vmlinux
+          echo '--- Module.symvers ---'
+          ls -l Module.symvers
+          echo "导出行数: $(wc -l < Module.symvers)"
+
       - name: Build module
         run: |
           cd src
-          make KDIR=${{ github.workspace }}/kernel KBUILD_MODPOST_WARN=1
+          make KDIR=${{ github.workspace }}/kernel
           ls -l *.ko
 
       - name: Verify module
