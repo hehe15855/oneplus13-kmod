@@ -52,7 +52,7 @@ jobs:
           make ARCH=arm64 LLVM=1 gki_defconfig
           ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --set-str LOCALVERSION "-android15-8-gf4dc45704e54-abogki446052083-4k"
-          ./scripts/config --disable MODVERSIONS
+          ./scripts/config --module MODVERSIONS
           ./scripts/config --enable KPROBES
           ./scripts/config --enable KALLSYMS_ALL
           ./scripts/config --disable MODULE_SIG_FORCE
