@@ -43,6 +43,9 @@ jobs:
       - name: Match device kernel version
         run: |
           cd kernel
+          # 删掉 .git：否则 scripts/setlocalversion 看到 dirty 会追加 '+'，
+          # 导致 vermagic 变成 ...-4k+ 与设备 ...-4k 差一个字符，insmod 直接 ENOEXEC
+          rm -rf .git
           sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 89/' Makefile
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)' Makefile
 
@@ -110,7 +113,13 @@ jobs:
           readelf -S hello.ko | grep -w __versions || { echo 'no __versions, MODVERSIONS not effective'; exit 1; }
           echo '--- crc entries ---'
           readelf -x __versions hello.ko | head -8
-          echo '--- 目标应是 6.6.89-android15-8-... ---'
+          echo '--- 强制：vermagic 必须与设备逐字符一致 ---'
+          if readelf -p .modinfo hello.ko | grep vermagic | grep -q '+'; then
+            echo 'FAIL: vermagic 带 +，与设备不匹配'; exit 1
+          fi
+          readelf -p .modinfo hello.ko | grep -q '6.6.89-android15-8-gf4dc45704e54-abogki446052083-4k ' \
+            || { echo 'FAIL: vermagic 与设备版本串不符'; exit 1; }
+          echo 'OK: vermagic 与设备一致'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
