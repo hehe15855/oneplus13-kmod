@@ -52,7 +52,7 @@ jobs:
           make ARCH=arm64 LLVM=1 gki_defconfig
           ./scripts/config --disable LOCALVERSION_AUTO
           ./scripts/config --set-str LOCALVERSION "-android15-8-gf4dc45704e54-abogki446052083-4k"
-          ./scripts/config --module MODVERSIONS
+          ./scripts/config --enable MODVERSIONS
           ./scripts/config --enable KPROBES
           ./scripts/config --enable KALLSYMS_ALL
           ./scripts/config --disable MODULE_SIG_FORCE
@@ -81,6 +81,19 @@ jobs:
           ls -l Module.symvers
           echo "导出行数: $(wc -l < Module.symvers)"
 
+      - name: Use device symbol CRCs
+        run: |
+          test -f symvers/Module.symvers.device || { echo 'missing symvers/Module.symvers.device'; exit 1; }
+          # 首行注释会让 modpost 直接 FATAL: parse error in symbol dump file
+          grep -v '^#' symvers/Module.symvers.device | grep -v '^$' > kernel/Module.symvers
+          echo "symbol lines: $(wc -l < kernel/Module.symvers)"
+          BAD=$(awk -F'\t' 'NF!=5' kernel/Module.symvers | wc -l)
+          test "$BAD" = "0" || { echo "字段数不是 5 的行: $BAD"; exit 1; }
+          ML=$(grep -w module_layout kernel/Module.symvers | cut -f1 | head -1)
+          echo "module_layout CRC = $ML"
+          test "$ML" = "0x4e276f37" || { echo 'module_layout CRC mismatch, abort'; exit 1; }
+          echo 'device symbol CRCs applied'
+
       - name: Build module
         run: |
           cd src
@@ -93,6 +106,10 @@ jobs:
           file hello.ko
           echo '--- vermagic ---'
           readelf -p .modinfo hello.ko | grep vermagic
+          echo '--- __versions section (required) ---'
+          readelf -S hello.ko | grep -w __versions || { echo 'no __versions, MODVERSIONS not effective'; exit 1; }
+          echo '--- crc entries ---'
+          readelf -x __versions hello.ko | head -8
           echo '--- 目标应是 6.6.89-android15-8-... ---'
 
       - name: Upload artifact

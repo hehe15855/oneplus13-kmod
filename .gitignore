@@ -1,1 +1,11 @@
 stealth_full.c.bak
+out-*/
+backups-*.bak
+*.old
+src/*.o
+src/*.ko
+src/*.mod
+src/*.mod.c
+src/.*.cmd
+src/Module.symvers
+src/modules.order
