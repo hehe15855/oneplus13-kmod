@@ -103,16 +103,29 @@ jobs:
           make KDIR=${{ github.workspace }}/kernel
           ls -l *.ko
 
+      - name: Empty __versions (skip CRC check)
+        run: |
+          cd src
+          # 去掉 __versions 段：内核 find_sec 找不到 -> num_versions=0 -> check_version 直接放行
+          objcopy --remove-section __versions hello.ko 2>/dev/null || true
+          echo '--- section count ---'
+          readelf -SW hello.ko | grep -c __versions || echo '0 (removed)'
+          echo '--- this_module size must be 0x600 ---'
+          readelf -SW hello.ko | grep gnu.linkonce.this_module | head -1
+
       - name: Verify module
         run: |
           cd src
           file hello.ko
           echo '--- vermagic ---'
           readelf -p .modinfo hello.ko | grep vermagic
-          echo '--- __versions section (required) ---'
-          readelf -S hello.ko | grep -w __versions || { echo 'no __versions, MODVERSIONS not effective'; exit 1; }
-          echo '--- crc entries ---'
-          readelf -x __versions hello.ko | head -8
+          echo '--- __versions must be REMOVED (else CRC check runs) ---'
+          if readelf -SW hello.ko | grep -qw __versions; then
+            echo 'FAIL: __versions still present'; exit 1
+          fi
+          echo 'OK: __versions removed'
+          echo '--- this_module size must be 0x600 ---'
+          readelf -SW hello.ko | grep gnu.linkonce.this_module | head -1
           echo '--- 强制：vermagic 必须与设备逐字符一致 ---'
           if readelf -p .modinfo hello.ko | grep vermagic | grep -q '+'; then
             echo 'FAIL: vermagic 带 +，与设备不匹配'; exit 1
