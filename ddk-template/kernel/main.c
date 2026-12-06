@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * mymod v0.3 —— 第一个过滤点：/proc/<pid>/maps（幽灵页）
+ * mymod v0.4 —— maps 隐藏，源头级
  *
- * 不做删行，做「改写」：
- *   show_map_vma 输出完一行后，如果这行指向敏感模块（frida/gum/lspd/riru…），
- *   把路径部分整体填成空格 —— 这一行留着，地址范围连续，看起来就是个匿名映射。
+ * 不再改 seq_file 的输出文本，而是临时把 vma->vm_file 置 NULL：
+ *   show_map_vma 内部看到 file==NULL，就走匿名映射分支，
+ *   这一行自然渲染成没有路径的样子 —— 不用改一个字节的 buf。
  *
- * 为什么不用删行：删行会在地址上留空洞（前后两行的起止地址接不上），
- * 拿到的 maps 一眼就能看出被动过。改写则地址完全连续。
+ * 好处：/proc/<pid>/maps、smaps、numa_maps 读到的都一致，
+ *       因为它们都从 vma 取信息，不是各自拼字符串。
+ * post_handler 里立刻还原，进程自己照样能用这个映射。
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -26,7 +27,7 @@
 
 static bool log_hits;
 module_param(log_hits, bool, 0644);
-MODULE_PARM_DESC(log_hits, "log rewritten lines");
+MODULE_PARM_DESC(log_hits, "log masked mappings");
 
 static unsigned int uid_min = 10000;
 module_param(uid_min, uint, 0644);
@@ -40,8 +41,9 @@ static const char *const sus_tokens[] = {
 };
 
 struct saved_ctx {
-	struct seq_file *m;
-	size_t count;
+	struct vm_area_struct *vma;
+	struct file *file;
+	bool swapped;
 };
 static DEFINE_PER_CPU(struct saved_ctx, saved);
 
@@ -62,71 +64,56 @@ static bool has_sus(const char *s, size_t len)
 	return false;
 }
 
-/* 从 line[start..end) 里，找出路径字段的起点（dev 之后的双空格） */
-static size_t path_offset(const char *line, size_t len)
+static bool vma_is_sus(struct vm_area_struct *vma)
 {
-	size_t i;
-	/* 跳过前 5 个字段：addr perms offset dev inode，用空格计数不好，改找最后一个 "  " */
-	for (i = 0; i + 1 < len; i++) {
-		if (line[i] == ' ' && line[i + 1] == ' ') {
-			/* 跳过多余空格，看后面是不是可打印非空格 */
-			size_t j = i + 2;
-			while (j < len && line[j] == ' ')
-				j++;
-			if (j < len && line[j] != '\n')
-				return i;
-		}
-	}
-	return len;
+	struct file *file;
+	const char *n;
+	if (!vma)
+		return false;
+	file = vma->vm_file;
+	if (!file || !file->f_path.dentry)
+		return false;
+	n = file->f_path.dentry->d_name.name;
+	return n && has_sus(n, strlen(n));
 }
 
 static int map_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
+	struct vm_area_struct *vma = (struct vm_area_struct *)regs->regs[1];
 	struct saved_ctx *s = this_cpu_ptr(&saved);
 
 	atomic64_inc(&n_total);
-	s->m = m;
-	s->count = m ? m->count : 0;
+	s->vma = NULL;
+	s->file = NULL;
+	s->swapped = false;
+
+	if (!vma || !vma_is_sus(vma))
+		return 0;
+
+	if (from_kuid_munged(current_user_ns(), current_uid()) < uid_min)
+		return 0;
+
+	s->vma = vma;
+	s->file = vma->vm_file;
+	vma->vm_file = NULL;
+	s->swapped = true;
 	return 0;
 }
 
 static void map_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
 	struct saved_ctx *s = this_cpu_ptr(&saved);
-	size_t start, len, off, i;
-	u32 uid;
 
-	if (!m || m != s->m || !m->buf)
-		return;
-	start = s->count;
-	if (m->count <= start)
-		return;
-	len = m->count - start;
-
-	if (!has_sus(m->buf + start, len))
+	if (!s->swapped)
 		return;
 
-	uid = from_kuid_munged(current_user_ns(), current_uid());
-	if (uid < uid_min)
-		return;
-
-	off = path_offset(m->buf + start, len);
-	if (off >= len)
-		return;
-
-	/* 把路径字段整段填空格，保留行尾换行 */
-	for (i = off; i < len; i++) {
-		if (m->buf[start + i] == '\n')
-			break;
-		m->buf[start + i] = ' ';
-	}
-
+	if (s->vma)
+		s->vma->vm_file = s->file;
+	s->swapped = false;
 	atomic64_inc(&n_hit);
 	if (log_hits)
-		pr_info_ratelimited(DRV ": rewrote map line uid=%u comm=%s\n",
-				      uid, current->comm);
+		pr_info_ratelimited(DRV ": masked mapping uid=%u comm=%s\n",
+				      from_kuid_munged(current_user_ns(), current_uid()), current->comm);
 }
 
 static struct kprobe kp_maps = {
@@ -142,7 +129,7 @@ static int __init mymod_init(void)
 		pr_err(DRV ": register show_map_vma failed %d\n", ret);
 		return ret;
 	}
-	pr_info(DRV ": ghost-map active, uid>=%u\n", uid_min);
+	pr_info(DRV ": source-level map mask active, uid>=%u\n", uid_min);
 	return 0;
 }
 
@@ -158,5 +145,5 @@ module_exit(mymod_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("local");
-MODULE_DESCRIPTION("ghost map lines: rewrite sensitive /proc/pid/maps entries");
-MODULE_VERSION("0.3");
+MODULE_DESCRIPTION("source-level maps masking via vm_file swap");
+MODULE_VERSION("0.4");
