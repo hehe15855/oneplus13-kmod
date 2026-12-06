@@ -1,12 +1,12 @@
-name: Build (DDK)
+name: Build DDK module
 
 on:
   workflow_dispatch:
   push:
     branches: [ master, main ]
     paths:
-      - 'kernel/**'
-      - '.github/workflows/build.yaml'
+      - 'ddk-template/kernel/**'
+      - '.github/workflows/build-ddk.yml'
 
 jobs:
   build:
@@ -19,15 +19,22 @@ jobs:
       image: ghcr.io/ylarod/ddk:${{ matrix.kmi }}
     steps:
       - uses: actions/checkout@v4
+      - name: Show env
+        run: |
+          uname -a
+          echo "KERNEL_SRC=$KERNEL_SRC"
+          ls "$KERNEL_SRC" | head -5
       - name: Build for ${{ matrix.kmi }}
         run: |
-          cd kernel
+          cd ddk-template/kernel
           export KDIR=$KERNEL_SRC
           make -f Makefile.ddk modules
           llvm-strip -d mymod.ko
+          echo '--- verify ---'
           readelf -p .modinfo mymod.ko | grep -E 'vermagic|name='
+          readelf -SW mymod.ko | grep -cE '\.debug_' || echo '0 debug sections'
       - uses: actions/upload-artifact@v4
         with:
           name: mymod-${{ matrix.kmi }}-arm64
-          path: kernel/mymod.ko
+          path: ddk-template/kernel/mymod.ko
           if-no-files-found: error
