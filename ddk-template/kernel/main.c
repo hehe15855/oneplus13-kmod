@@ -246,6 +246,9 @@ static struct kprobe kp_comm = { .symbol_name = "proc_task_name", .pre_handler =
 static struct kprobe kp_stat = { .symbol_name = "proc_pid_status", .pre_handler = status_pre, .post_handler = status_post };
 static struct kprobe kp_tcp  = { .symbol_name = "tcp4_seq_show", .pre_handler = tcp_pre, .post_handler = tcp_post };
 
+/* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
+static struct kobject *mymod_parent_backup;
+
 static int __init mymod_init(void)
 {
 	int r1, r2, r3, r4;
@@ -259,14 +262,15 @@ static int __init mymod_init(void)
 		return -EINVAL;
 
 	/* 从 sysfs 摘掉 /sys/module/mymod（与 fgetpriority 同做法） */
+	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 	return 0;
 }
 
 static void __exit mymod_exit(void)
 {
-	/* 卸载前把 sysfs 目录放回去，否则 kobject 清理会崩 */
-	kobject_add(&THIS_MODULE->mkobj.kobj, kernel_kobj, THIS_MODULE->name);
+	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
+	kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name);
 	unregister_kprobe(&kp_tcp);
 	unregister_kprobe(&kp_stat);
 	unregister_kprobe(&kp_comm);
