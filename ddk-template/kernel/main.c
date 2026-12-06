@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/mm.h>
+#include <linux/seq_file.h>
 #include <linux/fs.h>
 #include <linux/dcache.h>
 #include <linux/sched.h>
