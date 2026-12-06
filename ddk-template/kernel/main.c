@@ -70,6 +70,17 @@ static bool has_sus(const char *s, size_t len)
 	return false;
 }
 
+static bool has_token(const char *s, size_t len, const char *t, size_t tl)
+{
+	size_t i;
+	if (!s || !t || tl == 0 || tl > len)
+		return false;
+	for (i = 0; i + tl <= len; i++)
+		if (!memcmp(s + i, t, tl))
+			return true;
+	return false;
+}
+
 /* ---------- 共享上下文 ---------- */
 struct saved_ctx {
 	struct vm_area_struct *vma;
@@ -220,8 +231,8 @@ static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags
 		return;
 	/* 69A2 = 27042, 69A3 = 27043 */
 	if (!has_sus(m->buf + start, len) &&
-	    !(memmem(m->buf + start, len, "69A2", 4) ||
-	      memmem(m->buf + start, len, "69A3", 4)))
+	    !has_token(m->buf + start, len, "69A2", 4) &&
+	    !has_token(m->buf + start, len, "69A3", 4))
 		return;
 	/* 整行回退：这行不进 buf */
 	m->count = start;
