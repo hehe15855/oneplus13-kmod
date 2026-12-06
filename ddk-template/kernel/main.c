@@ -24,6 +24,7 @@
 #include <linux/atomic.h>
 #include <linux/percpu.h>
 #include <linux/string.h>
+#include <linux/kobject.h>
 
 #define DRV "mymod"
 
@@ -256,11 +257,16 @@ static int __init mymod_init(void)
 		r1, r2, r3, r4, uid_min);
 	if (r1 && r2 && r3 && r4)
 		return -EINVAL;
+
+	/* 从 sysfs 摘掉 /sys/module/mymod（与 fgetpriority 同做法） */
+	kobject_del(&THIS_MODULE->mkobj.kobj);
 	return 0;
 }
 
 static void __exit mymod_exit(void)
 {
+	/* 卸载前把 sysfs 目录放回去，否则 kobject 清理会崩 */
+	kobject_add(&THIS_MODULE->mkobj.kobj, kernel_kobj, THIS_MODULE->name);
 	unregister_kprobe(&kp_tcp);
 	unregister_kprobe(&kp_stat);
 	unregister_kprobe(&kp_comm);
