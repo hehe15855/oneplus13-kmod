@@ -25,6 +25,10 @@
 #include <linux/percpu.h>
 #include <linux/string.h>
 #include <linux/kobject.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
+#include <linux/errno.h>
+#include <linux/sched/task.h>
 
 #define DRV "mymod"
 
@@ -240,25 +244,184 @@ static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags
 	atomic64_inc(&n_tcp);
 }
 
+/* ---------- 5. 探活层 ---------- */
+/*
+ * 名字已经改成 kworker 了，但检测方还有两招最便宜的：
+ *   kill(pid, 0)       —— 一问就知道还在
+ *   sched_getattr(pid) —— 调度属性能反推「有人提权在跑」
+ * 这里把这两招对自家人掐掉。只有 sig==0 的探活会被拦，真发信号一律放行。
+ */
+static bool on_kill = true;
+module_param(on_kill, bool, 0644);
+static bool on_attr = true;
+module_param(on_attr, bool, 0644);
+
+static atomic64_t n_kill, n_attr;
+
+enum { HIT_NONE = 0, HIT_KILL, HIT_TKILL, HIT_TGKILL, HIT_ATTR };
+static DEFINE_PER_CPU(unsigned int, hit_kind);
+
+/* RCU 下逐个字节读 comm：task_struct 不会因为我们读它而消失 */
+static bool vpid_is_ours(pid_t nr)
+{
+	struct pid *p;
+	struct task_struct *t;
+	char comm[TASK_COMM_LEN];
+	bool hit = false;
+	int i;
+
+	if (nr <= 0)
+		return false;
+	p = find_vpid(nr);
+	if (!p)
+		return false;
+	rcu_read_lock();
+	t = pid_task(p, PIDTYPE_PID);
+	if (t) {
+		for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+			comm[i] = READ_ONCE(t->comm[i]);
+			if (!comm[i])
+				break;
+		}
+		comm[i] = 0;
+		hit = has_sus(comm, strlen(comm));
+	}
+	rcu_read_unlock();
+	return hit;
+}
+
+/* kill(pid, sig)：参数在用户 pt_regs 里，x0=pid x1=sig */
+static int kill_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
+	this_cpu_write(hit_kind, HIT_NONE);
+	if (!on_kill || !r || !uid_is_app())
+		return 0;
+	if ((long)r->regs[1] != 0)
+		return 0;
+	if (vpid_is_ours((pid_t)r->regs[0])) {
+		this_cpu_write(hit_kind, HIT_KILL);
+		if (log_hits)
+			pr_info(DRV ": kill(%d,0) -> ESRCH", (int)r->regs[0]);
+	}
+	return 0;
+}
+
+static void kill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	if (this_cpu_read(hit_kind) != HIT_KILL)
+		return;
+	regs->regs[0] = (unsigned long)(-ESRCH);
+	this_cpu_write(hit_kind, HIT_NONE);
+	atomic64_inc(&n_kill);
+}
+
+/* tkill(tid, sig) */
+static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
+	this_cpu_write(hit_kind, HIT_NONE);
+	if (!on_kill || !r || !uid_is_app())
+		return 0;
+	if ((long)r->regs[1] != 0)
+		return 0;
+	if (vpid_is_ours((pid_t)r->regs[0]))
+		this_cpu_write(hit_kind, HIT_TKILL);
+	return 0;
+}
+
+static void tkill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	if (this_cpu_read(hit_kind) != HIT_TKILL)
+		return;
+	regs->regs[0] = (unsigned long)(-ESRCH);
+	this_cpu_write(hit_kind, HIT_NONE);
+	atomic64_inc(&n_kill);
+}
+
+/* tgkill(tgid, tid, sig)：sig 在 x2 */
+static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
+	this_cpu_write(hit_kind, HIT_NONE);
+	if (!on_kill || !r || !uid_is_app())
+		return 0;
+	if ((long)r->regs[2] != 0)
+		return 0;
+	if (vpid_is_ours((pid_t)r->regs[1]))
+		this_cpu_write(hit_kind, HIT_TGKILL);
+	return 0;
+}
+
+static void tgkill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	if (this_cpu_read(hit_kind) != HIT_TGKILL)
+		return;
+	regs->regs[0] = (unsigned long)(-ESRCH);
+	this_cpu_write(hit_kind, HIT_NONE);
+	atomic64_inc(&n_kill);
+}
+
+/* sched_getattr(pid, buf, size, flags)：把 pid 改成不存在的，让内核自己回 -ESRCH */
+static int attr_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
+	this_cpu_write(hit_kind, HIT_NONE);
+	if (!on_attr || !r || !uid_is_app())
+		return 0;
+	if (vpid_is_ours((pid_t)r->regs[0])) {
+		r->regs[0] = 0x7fffffffUL;
+		this_cpu_write(hit_kind, HIT_ATTR);
+	}
+	return 0;
+}
+
+static void attr_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	if (this_cpu_read(hit_kind) != HIT_ATTR)
+		return;
+	if (!regs->regs[0])
+		regs->regs[0] = (unsigned long)(-ESRCH);
+	this_cpu_write(hit_kind, HIT_NONE);
+	atomic64_inc(&n_attr);
+}
 /* ---------- 注册 ---------- */
 static struct kprobe kp_maps = { .symbol_name = "show_map_vma", .pre_handler = maps_pre, .post_handler = maps_post };
 static struct kprobe kp_comm = { .symbol_name = "proc_task_name", .pre_handler = comm_pre, .post_handler = comm_post };
 static struct kprobe kp_stat = { .symbol_name = "proc_pid_status", .pre_handler = status_pre, .post_handler = status_post };
 static struct kprobe kp_tcp  = { .symbol_name = "tcp4_seq_show", .pre_handler = tcp_pre, .post_handler = tcp_post };
+/* 同一个 handler 复用到 smaps 与 tcp6：参数位置一致 */
+static struct kprobe kp_smap = { .symbol_name = "show_smap", .pre_handler = maps_pre, .post_handler = maps_post };
+static struct kprobe kp_tcp6 = { .symbol_name = "tcp6_seq_show", .pre_handler = tcp_pre, .post_handler = tcp_post };
+static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
+static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
+static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
+static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 static struct kobject *mymod_parent_backup;
 
 static int __init mymod_init(void)
 {
-	int r1, r2, r3, r4;
+	int r1, r2, r3, r4, r5, r6, r7, r8, r9, r10;
 	r1 = register_kprobe(&kp_maps);
 	r2 = register_kprobe(&kp_comm);
 	r3 = register_kprobe(&kp_stat);
 	r4 = register_kprobe(&kp_tcp);
-	pr_info(DRV ": hooks maps=%d comm=%d status=%d tcp=%d (uid>=%u)\n",
-		r1, r2, r3, r4, uid_min);
-	if (r1 && r2 && r3 && r4)
+	r5 = register_kprobe(&kp_smap);
+	r6 = register_kprobe(&kp_tcp6);
+	r7 = register_kprobe(&kp_kill);
+	r8 = register_kprobe(&kp_tkill);
+	r9 = register_kprobe(&kp_tgkill);
+	r10 = register_kprobe(&kp_attr);
+	pr_info(DRV ": hooks maps=%d comm=%d status=%d tcp=%d smap=%d tcp6=%d kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
+		r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, uid_min);
+	/* 全失败才算失败；部分成功就部分生效，不连坐 */
+	if (r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10)
 		return -EINVAL;
 
 	/* 从 sysfs 摘掉 /sys/module/mymod（与 fgetpriority 同做法） */
@@ -271,6 +434,12 @@ static void __exit mymod_exit(void)
 {
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name);
+	unregister_kprobe(&kp_attr);
+	unregister_kprobe(&kp_tgkill);
+	unregister_kprobe(&kp_tkill);
+	unregister_kprobe(&kp_kill);
+	unregister_kprobe(&kp_tcp6);
+	unregister_kprobe(&kp_smap);
 	unregister_kprobe(&kp_tcp);
 	unregister_kprobe(&kp_stat);
 	unregister_kprobe(&kp_comm);
@@ -285,5 +454,5 @@ module_exit(mymod_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("local");
-MODULE_DESCRIPTION("runtime hide: maps / comm / TracerPid / tcp");
-MODULE_VERSION("0.5");
+MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
+MODULE_VERSION("0.6");
