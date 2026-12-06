@@ -1,0 +1,10 @@
+menu "mymod"
+
+config MYMOD
+	tristate "skeleton module"
+	depends on ARM64 && KALLSYMS
+	default m
+	help
+	  skeleton kernel module.
+
+endmenu

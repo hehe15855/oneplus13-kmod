@@ -1,0 +1,6 @@
+id=mymod
+name=mymod
+version=v0.1
+versionCode=1
+author=local
+description=Skeleton kernel module built with Android DDK.

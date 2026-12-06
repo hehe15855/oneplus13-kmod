@@ -1,0 +1,20 @@
+# Android DDK 构建入口（照 fgetpriority 的写法）
+# 用法：KDIR=$KERNEL_SRC make -f Makefile.ddk modules
+CONFIG_NAME := MYMOD
+MODULE_NAME := mymod
+obj-$(CONFIG_$(CONFIG_NAME)) += $(MODULE_NAME).o
+$(MODULE_NAME)-m := main.o
+
+export CONFIG_$(CONFIG_NAME)=m
+
+MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+
+$(info -- KDIR: $(KDIR))
+$(info -- MDIR: $(MDIR))
+
+modules:
+	make -C $(KDIR) M=$(MDIR) EXTRA_CFLAGS="-w" modules
+clean:
+	make -C $(KDIR) M=$(MDIR) clean
+
+.PHONY: modules clean
