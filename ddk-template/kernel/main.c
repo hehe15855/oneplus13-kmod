@@ -531,7 +531,7 @@ long ih_attr_handler(const struct pt_regs *regs);
  * 所以直接读 /proc/kallsyms：filp_open / kernel_read / filp_close 都导出，
  * 而且这一步只在 init 里发生一次，不留任何 /proc 可见项。
  */
-static unsigned long my_lookup_name(const char *name)
+static unsigned long proc_lookup(const char *name)
 {
 	struct file *f;
 	loff_t pos = 0;
@@ -539,10 +539,10 @@ static unsigned long my_lookup_name(const char *name)
 	unsigned long addr = 0;
 	size_t namelen = strlen(name);
 	ssize_t n;
-	char *line, *next;
+	int carry = 0;
 
 	/* 4096 字节不能放栈上：内核栈只有 16K，-Wframe-larger-than 也不放行 */
-	buf = kmalloc(4096, GFP_KERNEL);
+	buf = kmalloc(8192, GFP_KERNEL);
 	if (!buf)
 		return 0;
 	f = filp_open("/proc/kallsyms", O_RDONLY, 0);
@@ -551,8 +551,25 @@ static unsigned long my_lookup_name(const char *name)
 		return 0;
 	}
 
-	while ((n = kernel_read(f, buf, 4095, &pos)) > 0) {
-		buf[n] = 0;
+	/* 按块读，但一块的最后一行可能被切断 —— 留在 buffer 开头，与下一块拼起来。
+	 * 不处理的话，正好跨边界的那个符号会被读成半截名字，查不到。 */
+	while ((n = kernel_read(f, buf + carry, 8191 - carry, &pos)) > 0) {
+		char *line, *next, *lastnl;
+
+		buf[carry + n] = 0;
+		lastnl = strrchr(buf, '\n');
+		if (!lastnl) {
+			/* 整块没有换行：极长的行，丢掉防止死循环 */
+			if (carry + n > 4096)
+				carry = 0;
+			else
+				carry += n;
+			continue;
+		}
+		carry = (buf + carry + n) - (lastnl + 1);
+		memmove(buf, lastnl + 1, carry);
+		*lastnl = 0;
+
 		for (line = buf; line && *line; line = next) {
 			char *sp1, *sp2, *eol;
 
@@ -581,6 +598,37 @@ out:
 	filp_close(f, NULL);
 	kfree(buf);
 	return addr;
+}
+
+/* 用 kprobe 拿符号地址。
+ *
+ * kprobe 内部走内核自己的 kallsyms 表，不经过 /proc/kallsyms ——
+ * 所以 SUSFS 对那个文件的过滤（这台机器上删了 33792 行）碰不到它，
+ * 比读文件可靠得多。aarch64_insn_patch_text 带 __kprobes 标记，
+ * 在黑名单里挂不上，那个仍然只能读文件。
+ */
+static unsigned long kp_lookup(const char *name)
+{
+	struct kprobe kp;
+	unsigned long addr = 0;
+
+	memset(&kp, 0, sizeof(kp));
+	kp.symbol_name = name;
+	if (!register_kprobe(&kp)) {
+		addr = (unsigned long)kp.addr;
+		unregister_kprobe(&kp);
+	}
+	return addr;
+}
+
+/* 两路取地址：先 kprobe（不受过滤影响），再退回读 /proc/kallsyms */
+static unsigned long my_lookup_name(const char *name)
+{
+	unsigned long a = kp_lookup(name);
+
+	if (a)
+		return a;
+	return proc_lookup(name);
 }
 
 /* 五个不导出的内核函数，全部走指针 */
