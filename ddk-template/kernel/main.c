@@ -635,10 +635,32 @@ static bool ih_is_pcrel(u32 insn)
 }
 
 /* 已经是 ldr x16,#8 ; br x16 —— 说明这段被挂过了 */
+/* 判断函数头是否已被别人改过。
+ *
+ * 只认一种格式会漏：SUSFS / KSU 那些框架各用各的跳转形态，漏判就会把人家的
+ * 补丁覆盖掉，对方的隐藏当场失效。宁可误判（跳过不装）也不误伤。
+ *
+ * 认这三种：
+ *   1. LDR Xt, #8  + BR Xt      （本人与多数框架用，寄存器任意）
+ *   2. B target                 （opcode 000101，直接跳）
+ *   3. ADRP + ADD + BR          （先算地址再跳）
+ */
 static bool ih_already_hooked(const u32 *insn)
 {
-	return (insn[0] & 0xFF00001Fu) == 0x58000010u &&
-	       (insn[1] & 0xFFFFFC1Fu) == 0xD61F0000u;
+	u32 i0 = insn[0], i1 = insn[1];
+
+	if ((i0 & 0xFF000000u) == 0x58000000u &&
+	    (i1 & 0xFFFFFC1Fu) == 0xD61F0000u)
+		return true;
+
+	if ((i0 & 0xFC000000u) == 0x14000000u)
+		return true;
+
+	if ((i0 & 0x9F000000u) == 0x90000000u &&
+	    (i1 & 0xFFC00000u) == 0x91000000u)
+		return true;
+
+	return false;
 }
 
 /* 逐条写 4 条指令；stop_machine 保证没有 CPU 正卡在中间 */
