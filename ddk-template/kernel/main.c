@@ -1355,4 +1355,4 @@ module_exit(mymod_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("0.6");
+MODULE_VERSION("0.7");
