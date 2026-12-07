@@ -122,8 +122,13 @@ jobs:
           readelf -SW mymod.ko | grep -w __versions || echo '(absent already)'
           # 去掉 __versions 段：内核 find_sec 找不到 -> num_versions=0 -> check_version 直接放行
           # 注意：原地 objcopy 不可靠，必须输出到新文件再替换
-          "$OBC" --remove-section=__versions mymod.ko mymod.ko.strip
+          # __versions 被 .debug_addr 引用，直接删会被拒：
+          #   "section '__versions' cannot be removed: (.debug_addr+...) has relocation"
+          # 所以先剥调试段，再删。模块不需要调试信息，顺带也小一圈。
+          "$OBC" --strip-debug mymod.ko mymod.ko.nodbg
+          "$OBC" --remove-section=__versions mymod.ko.nodbg mymod.ko.strip
           mv mymod.ko.strip mymod.ko
+          rm -f mymod.ko.nodbg
           echo '--- after ---'
           if readelf -SW mymod.ko | grep -qw __versions; then
             echo 'ERROR: __versions still present after objcopy'
