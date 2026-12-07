@@ -231,6 +231,12 @@ static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	size_t start, len;
 
+	if (log_hits)
+		pr_info(DRV ": tcp_post ENTER on_tcp=%d m=%px buf=%px pre_count=%zu now=%zu uid=%u app=%d",
+			on_tcp ? 1 : 0, m, m ? m->buf : NULL, s->count,
+			m ? (size_t)m->count : 0,
+			(unsigned int)from_kuid_munged(current_user_ns(), current_uid()),
+			uid_is_app() ? 1 : 0);
 	if (!on_tcp || !m || !m->buf)
 		return;
 	start = s->count;
@@ -1288,4 +1294,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("1.5-ddk-full");
+MODULE_VERSION("1.9-ddk-tcpdiag");
