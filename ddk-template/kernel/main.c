@@ -538,14 +538,96 @@ static int ih_find_cb(void *data, const char *name, unsigned long addr)
 	return 0;
 }
 
+
+/*
+ * 运行时取符号地址 —— 不走 EXPORT，也就不挑内核。
+ *
+ * 为什么不用 kallsyms_lookup_name：那个符号在 GKI 上不导出，链接就死了。
+ * 为什么不用 kallsyms_on_each_symbol：同样不导出。
+ * 所以直接读 /proc/kallsyms：filp_open / kernel_read / filp_close 都导出，
+ * 而且这一步只在 init 里发生一次，不留任何 /proc 可见项。
+ */
+static unsigned long my_lookup_name(const char *name)
+{
+	struct file *f;
+	loff_t pos = 0;
+	char *buf;
+	unsigned long addr = 0;
+	size_t namelen = strlen(name);
+	ssize_t n;
+	char *line, *next;
+
+	/* 4096 字节不能放栈上：内核栈只有 16K，-Wframe-larger-than 也不放行 */
+	buf = kmalloc(4096, GFP_KERNEL);
+	if (!buf)
+		return 0;
+	f = filp_open("/proc/kallsyms", O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		kfree(buf);
+		return 0;
+	}
+
+	while ((n = kernel_read(f, buf, 4095, &pos)) > 0) {
+		buf[n] = 0;
+		for (line = buf; line && *line; line = next) {
+			char *sp1, *sp2, *eol;
+
+			next = strchr(line, '\n');
+			if (next)
+				*next++ = 0;
+			/* 格式：<16 位十六进制地址> <类型> <名字> */
+			sp1 = strchr(line, ' ');
+			if (!sp1)
+				continue;
+			sp2 = strchr(sp1 + 1, ' ');
+			if (!sp2)
+				continue;
+			sp2++;
+			eol = sp2 + namelen;
+			if (*eol != 0 && *eol != '\t')
+				continue;
+			if (namelen && !strncmp(sp2, name, namelen)) {
+				if (!kstrtoul(line, 16, &addr))
+					goto out;
+				addr = 0;
+			}
+		}
+	}
+out:
+	filp_close(f, NULL);
+	kfree(buf);
+	return addr;
+}
+
+/* 五个不导出的内核函数，全部走指针 */
+static void *(*p_module_alloc)(unsigned long);
+static void  (*p_module_memfree)(void *);
+static int   (*p_set_memory_x)(unsigned long, int);
+static int   (*p_set_memory_nx)(unsigned long, int);
+static int   (*p_patch_text)(void *[], u32[], int);
+
+static int my_resolve_symbols(void)
+{
+	p_module_alloc   = (void *)my_lookup_name("module_alloc");
+	p_module_memfree = (void *)my_lookup_name("module_memfree");
+	p_set_memory_x   = (void *)my_lookup_name("set_memory_x");
+	p_set_memory_nx  = (void *)my_lookup_name("set_memory_nx");
+	p_patch_text     = (void *)my_lookup_name("aarch64_insn_patch_text");
+
+	if (!p_module_alloc || !p_module_memfree || !p_set_memory_x ||
+	    !p_set_memory_nx || !p_patch_text) {
+		pr_err(DRV ": symbol resolve failed (alloc=%d free=%d x=%d nx=%d patch=%d)\n",
+		       !!p_module_alloc, !!p_module_memfree, !!p_set_memory_x,
+		       !!p_set_memory_nx, !!p_patch_text);
+		return -ENOENT;
+	}
+	pr_info(DRV ": symbols resolved via /proc/kallsyms\n");
+	return 0;
+}
+
 static void *ih_lookup(const char *name)
 {
-	struct ih_find f;
-
-	f.name = name;
-	f.addr = 0;
-	kallsyms_on_each_symbol(ih_find_cb, &f);
-	return f.addr ? (void *)f.addr : NULL;
+	return (void *)my_lookup_name(name);
 }
 
 /* AArch64：前 4 条里只要有一条 PC 相对，搬进跳板就会算错 */
@@ -617,7 +699,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	}
 
 	/* 跳板：原 4 条 + 跳回 target+16 */
-	h->tramp = module_alloc(PAGE_SIZE);
+	h->tramp = p_module_alloc(PAGE_SIZE);
 	if (!h->tramp)
 		return -ENOMEM;
 	memset(h->tramp, 0, PAGE_SIZE);
@@ -628,7 +710,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	t[5] = 0xD61F0200u;            /* br  x16     */
 	*(u64 *)&t[6] = (u64)h->target + 16;
 	/* 先可执行，再刷 icache —— 顺序反了 CPU 可能取到还没刷新的空页 */
-	if (set_memory_x((unsigned long)h->tramp, 1))
+	if (p_set_memory_x((unsigned long)h->tramp, 1))
 		pr_warn(DRV ": set_memory_x failed for tramp\n");
 	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 32);
 	*slot = h->tramp;
@@ -641,8 +723,8 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	if (ret) {
 		pr_info(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
 		ih_write4(h->target, h->backup);
-		set_memory_nx((unsigned long)h->tramp, 1);
-		module_memfree(h->tramp);
+		p_set_memory_nx((unsigned long)h->tramp, 1);
+		p_module_memfree(h->tramp);
 		h->tramp = NULL;
 		*slot = NULL;
 		return -EIO;
@@ -735,7 +817,7 @@ static int ihook_init(void)
 
 	if (!on_ihook)
 		return 0;
-	ih_patch_arr = (ih_patch_arr_fn)ih_lookup("aarch64_insn_patch_text");
+	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
 	if (!ih_patch_arr) {
 		pr_info(DRV ": ihook: no patch_text, fall back to kprobe\n");
 		return 0;
@@ -783,8 +865,8 @@ static int ihook_exit(void)
 		h->installed = false;
 		pr_info(DRV ": ihook %s restored\n", h->sym);
 		if (h->tramp) {
-			set_memory_nx((unsigned long)h->tramp, 1);
-			module_memfree(h->tramp);
+			p_set_memory_nx((unsigned long)h->tramp, 1);
+			p_module_memfree(h->tramp);
 			h->tramp = NULL;
 		}
 	}
@@ -1158,11 +1240,14 @@ static int __init mymod_init(void)
 	/* 先试 inline hook：装上的就不再注册 kprobe —— /sys/kernel/debug/kprobes/list
 	 * 里看不到它，也没有单步异常的时序。装不上的才退回 kprobe。
 	 */
+	/* 先把不导出的内核函数地址解析出来，拿不到就整层放弃 */
+	if (my_resolve_symbols())
+		on_ihook = false;
 	r11 = register_kprobe(&kp_unix);
 	/* 补丁函数不管开不开 ihook 都要先拿到 —— prctl / filldir64 也靠它，
 	 * 只在 ihook_init() 里找的话，on_ihook=0 时这两个永远装不上 */
 	if (!ih_patch_arr)
-		ih_patch_arr = (ih_patch_arr_fn)ih_lookup("aarch64_insn_patch_text");
+		ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
 	if (on_ihook)
 		ihook_init();
 	/* 访问通道 + 进程隐藏：都靠 inline hook（kprobe 拦不住"什么都不写"） */
