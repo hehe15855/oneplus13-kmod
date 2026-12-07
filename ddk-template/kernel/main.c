@@ -285,7 +285,6 @@ static bool vpid_is_ours(pid_t nr)
 	struct task_struct *t;
 	char comm[TASK_COMM_LEN];
 	bool hit = false;
-	int i;
 
 	if (nr <= 0)
 		return false;
@@ -1028,7 +1027,7 @@ static long m_switch(unsigned long arg)
 long ih_prctl_handler(const struct pt_regs *regs)
 {
 	struct pt_regs *r = (struct pt_regs *)regs;
-	int option, cmd;
+	int cmd;
 	unsigned long arg3;
 
 	if (!r)
@@ -1095,7 +1094,6 @@ static bool name_is_hidden(const char *name, int namlen)
 		t = pid_task(p, PIDTYPE_PID);
 		if (t) {
 			char comm[TASK_COMM_LEN];
-			int i;
 
 			read_comm(t, comm);
 			hit = has_sus(comm, strlen(comm)) || !strncmp(comm, "adb", 3);
@@ -1183,6 +1181,8 @@ static int __init mymod_init(void)
 	pr_info(DRV ": hooks maps=%d comm=%d status=%d tcp=%d smap=%d tcp6=%d kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
 		r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, uid_min);
 	/* 全失败才算失败；部分成功就部分生效，不连坐 */
+	if (r11)
+		pr_warn(DRV ": unix_seq_show unavailable (%d), adb socket not hidden\n", r11);
 	if (r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10)
 		return -EINVAL;
 
