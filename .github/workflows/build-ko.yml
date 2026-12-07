@@ -104,39 +104,27 @@ jobs:
           make KDIR=${{ github.workspace }}/kernel
           ls -l *.ko
 
-      - name: Empty __versions (skip CRC check)
+      - name: Strip debug (keep __versions)
         run: |
           cd src
           set -e
-          # .ko 是 aarch64 ELF，而 runner 是 x86_64；x86 的 objcopy 不认这个格式
-          # （报 "Unable to recognise the format"）。llvm-objcopy 跨架构，用它。
+          # .ko 是 aarch64 ELF，runner 是 x86_64，x86 的 objcopy 不认这个格式。
+          # 用 llvm-objcopy，它跨架构。
           OBC=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || command -v llvm-objcopy-17 || true)
           if [ -z "$OBC" ]; then
             echo 'ERROR: no llvm-objcopy on runner'
-            ls /usr/lib/llvm-*/bin/ 2>/dev/null | head
             exit 1
           fi
           echo "--- objcopy: $OBC ---"
-          "$OBC" --version | head -1
-          echo '--- before ---'
-          readelf -SW mymod.ko | grep -w __versions || echo '(absent already)'
-          # 去掉 __versions 段：内核 find_sec 找不到 -> num_versions=0 -> check_version 直接放行
-          # 注意：原地 objcopy 不可靠，必须输出到新文件再替换
-          # __versions 被 .debug_addr 引用，直接删会被拒：
-          #   "section '__versions' cannot be removed: (.debug_addr+...) has relocation"
-          # 所以先剥调试段，再删。模块不需要调试信息，顺带也小一圈。
-          "$OBC" --strip-debug mymod.ko mymod.ko.nodbg
-          "$OBC" --remove-section=__versions mymod.ko.nodbg mymod.ko.strip
+          # 只剥调试信息（体积 198K -> 56K），__versions 必须留着：
+          # 内核 check_modstruct_version() 要拿它里面的 module_layout CRC 做校验，
+          # 段没了就静默返回 -ENOEXEC（dmesg 一个字都不打）。第 10 步已把 CRC
+          # 换成设备值，所以这里原样保留才是对的。
+          "$OBC" --strip-debug mymod.ko mymod.ko.strip
           mv mymod.ko.strip mymod.ko
-          rm -f mymod.ko.nodbg
-          echo '--- after ---'
-          if readelf -SW mymod.ko | grep -qw __versions; then
-            echo 'ERROR: __versions still present after objcopy'
-            exit 1
-          fi
-          echo 'OK: __versions removed'
-          echo '--- this_module size must be 0x600 ---'
-          readelf -SW mymod.ko | grep gnu.linkonce.this_module | head -1
+          echo '--- __versions 必须在 ---'
+          readelf -SW mymod.ko | grep -w __versions || { echo 'ERROR: __versions missing'; exit 1; }
+          echo 'OK: __versions kept, debug stripped'
 
       - name: Verify module
         run: |
@@ -144,11 +132,39 @@ jobs:
           file mymod.ko
           echo '--- vermagic ---'
           readelf -p .modinfo mymod.ko | grep vermagic
-          echo '--- __versions must be REMOVED (else CRC check runs) ---'
-          if readelf -SW mymod.ko | grep -qw __versions; then
-            echo 'FAIL: __versions still present'; exit 1
-          fi
-          echo 'OK: __versions removed'
+          # __versions 必须存在，否则内核 check_modstruct_version 直接 ENOEXEC
+          readelf -SW mymod.ko | grep -w __versions \
+            || { echo 'FAIL: __versions missing (kernel will reject silently)'; exit 1; }
+          echo 'OK: __versions present'
+          echo '--- module_layout CRC 必须是设备值 ---'
+          # __versions 每条 64 字节：crc(4) + name(56) + pad(4)
+          # 注意是 CRC 在前、名字在后，别弄反
+          python3 - <<'PYEOF'
+          import struct, subprocess, re, sys
+          out = subprocess.check_output(['readelf','-SW','mymod.ko'], text=True)
+          m = re.search(r'__versions\s+PROGBITS\s+[0-9a-f]+\s+([0-9a-f]+)\s+([0-9a-f]+)', out)
+          if not m:
+              print('FAIL: __versions not found'); sys.exit(1)
+          off = int(m.group(1), 16); size = int(m.group(2), 16)
+          print('__versions: off=0x%x size=%d entries=%d' % (off, size, size // 64))
+          data = open('mymod.ko','rb').read()[off:off+size]
+          found = None
+          names = []
+          # struct modversion_info { unsigned long crc; char name[56]; }
+          # arm64 上 unsigned long 是 8 字节，名字从 +8 开始
+          for i in range(0, len(data) - 63, 64):
+              crc = struct.unpack('<I', data[i:i+4])[0]
+              name = data[i+8:i+64].split(b'\0')[0].decode(errors='replace')
+              names.append(name)
+              if name == 'module_layout':
+                  found = crc
+          if found is None:
+              print('FAIL: module_layout 不在 __versions 里（前几条: %s）' % names[:5]); sys.exit(1)
+          print('module_layout CRC = 0x%08x' % found)
+          if found != 0x4e276f37:
+              print('FAIL: module_layout CRC 与设备不符'); sys.exit(1)
+          print('OK: module_layout CRC matches device (0x4e276f37)')
+          PYEOF
           echo '--- this_module size must be 0x600 ---'
           readelf -SW mymod.ko | grep gnu.linkonce.this_module | head -1
           echo '--- 强制：vermagic 必须与设备逐字符一致 ---'
