@@ -531,75 +531,6 @@ long ih_attr_handler(const struct pt_regs *regs);
  * 所以直接读 /proc/kallsyms：filp_open / kernel_read / filp_close 都导出，
  * 而且这一步只在 init 里发生一次，不留任何 /proc 可见项。
  */
-static unsigned long proc_lookup(const char *name)
-{
-	struct file *f;
-	loff_t pos = 0;
-	char *buf;
-	unsigned long addr = 0;
-	size_t namelen = strlen(name);
-	ssize_t n;
-	int carry = 0;
-
-	/* 4096 字节不能放栈上：内核栈只有 16K，-Wframe-larger-than 也不放行 */
-	buf = kmalloc(8192, GFP_KERNEL);
-	if (!buf)
-		return 0;
-	f = filp_open("/proc/kallsyms", O_RDONLY, 0);
-	if (IS_ERR(f)) {
-		kfree(buf);
-		return 0;
-	}
-
-	/* 按块读，但一块的最后一行可能被切断 —— 留在 buffer 开头，与下一块拼起来。
-	 * 不处理的话，正好跨边界的那个符号会被读成半截名字，查不到。 */
-	while ((n = kernel_read(f, buf + carry, 8191 - carry, &pos)) > 0) {
-		char *line, *next, *lastnl;
-
-		buf[carry + n] = 0;
-		lastnl = strrchr(buf, '\n');
-		if (!lastnl) {
-			/* 整块没有换行：极长的行，丢掉防止死循环 */
-			if (carry + n > 4096)
-				carry = 0;
-			else
-				carry += n;
-			continue;
-		}
-		carry = (buf + carry + n) - (lastnl + 1);
-		memmove(buf, lastnl + 1, carry);
-		*lastnl = 0;
-
-		for (line = buf; line && *line; line = next) {
-			char *sp1, *sp2, *eol;
-
-			next = strchr(line, '\n');
-			if (next)
-				*next++ = 0;
-			/* 格式：<16 位十六进制地址> <类型> <名字> */
-			sp1 = strchr(line, ' ');
-			if (!sp1)
-				continue;
-			sp2 = strchr(sp1 + 1, ' ');
-			if (!sp2)
-				continue;
-			sp2++;
-			eol = sp2 + namelen;
-			if (*eol != 0 && *eol != '\t')
-				continue;
-			if (namelen && !strncmp(sp2, name, namelen)) {
-				if (!kstrtoul(line, 16, &addr))
-					goto out;
-				addr = 0;
-			}
-		}
-	}
-out:
-	filp_close(f, NULL);
-	kfree(buf);
-	return addr;
-}
-
 /* 用 kprobe 拿符号地址。
  *
  * kprobe 内部走内核自己的 kallsyms 表，不经过 /proc/kallsyms ——
@@ -621,14 +552,16 @@ static unsigned long kp_lookup(const char *name)
 	return addr;
 }
 
-/* 两路取地址：先 kprobe（不受过滤影响），再退回读 /proc/kallsyms */
+/* 只走 kprobe 取地址。
+ *
+ * 原来还有一条读 /proc/kallsyms 的退路，但那条依赖 filp_open，
+ * 而 filp_open 在 GKI 的 Module.symvers 里不存在 —— modpost 直接
+ * 报 undefined，整个模块链接不出来。kprobe 内部走内核自己的
+ * kallsyms 表，不需要 filp_open，所以只留这一条。
+ */
 static unsigned long my_lookup_name(const char *name)
 {
-	unsigned long a = kp_lookup(name);
-
-	if (a)
-		return a;
-	return proc_lookup(name);
+	return kp_lookup(name);
 }
 
 /* 五个不导出的内核函数，全部走指针 */
@@ -1354,15 +1287,6 @@ module_exit(mymod_exit);
 
 MODULE_LICENSE("GPL");
 
-/*
- * Android 15 的 GKI 把 VFS 里几个常用函数圈进了命名空间：
- *   filp_open / kernel_read  -> ANDROID_GKI_VFS_EXPORT_ONLY
- *   （设备内核上 kernel_read 报的是 VFS_internal_...，版本有差异）
- * 不 import 的话 modpost 能过、insmod 会报 "Unknown symbol"，模块整个加载不了。
- * 两个都写上，不管设备是哪个变体都能用；多写一个不存在的 namespace 不会报错。
- */
-MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
 MODULE_VERSION("0.7");
