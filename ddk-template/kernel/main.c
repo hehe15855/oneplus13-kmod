@@ -715,9 +715,15 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	t[4] = 0x58000050u;            /* ldr x16, #8 */
 	t[5] = 0xD61F0200u;            /* br  x16     */
 	*(u64 *)&t[6] = (u64)h->target + 16;
-	/* 先可执行，再刷 icache —— 顺序反了 CPU 可能取到还没刷新的空页 */
-	if (p_set_memory_x((unsigned long)h->tramp, 1))
-		pr_warn(DRV ": set_memory_x failed for tramp\n");
+	/* 先可执行，再刷 icache —— 顺序反了 CPU 可能取到还没刷新的空页。
+	 * module_alloc 给的是 PAGE_KERNEL（不可执行）；这里失败就等于补丁打上去
+	 * 也会在 CPU 取指时 SIGILL，所以必须当场放弃，不能只 warn 了事。 */
+	if (p_set_memory_x((unsigned long)h->tramp, 1)) {
+		pr_err(DRV ": ihook %s: set_memory_x failed, abort\n", sym);
+		p_module_memfree(h->tramp);
+		h->tramp = NULL;
+		return -EIO;
+	}
 	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 32);
 	*slot = h->tramp;
 
