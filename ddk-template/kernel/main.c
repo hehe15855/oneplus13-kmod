@@ -651,7 +651,8 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	t[5] = 0xD61F0200u;            /* br  x16     */
 	*(u64 *)&t[6] = (u64)h->target + 16;
 	/* 先可执行，再刷 icache —— 顺序反了 CPU 可能取到还没刷新的空页 */
-	set_memory_x((unsigned long)h->tramp, 1);
+	if (set_memory_x((unsigned long)h->tramp, 1))
+		pr_warn(DRV ": set_memory_x failed for tramp\n");
 	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 32);
 	*slot = h->tramp;
 
@@ -944,7 +945,8 @@ static int __init mymod_init(void)
 static void __exit mymod_exit(void)
 {
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
-	kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name);
+	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
+		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 	self_hide_exit();
 	if (ihook_exit())
 		pr_err(DRV ": some ihooks left patched\n");
