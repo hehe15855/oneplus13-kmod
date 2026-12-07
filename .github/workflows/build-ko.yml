@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'src/**'
+      - 'ddk-template/**'
       - '.github/workflows/**'
 
 jobs:
