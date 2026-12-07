@@ -1353,6 +1353,16 @@ module_init(mymod_init);
 module_exit(mymod_exit);
 
 MODULE_LICENSE("GPL");
+
+/*
+ * Android 15 的 GKI 把 VFS 里几个常用函数圈进了命名空间：
+ *   filp_open / kernel_read  -> ANDROID_GKI_VFS_EXPORT_ONLY
+ *   （设备内核上 kernel_read 报的是 VFS_internal_...，版本有差异）
+ * 不 import 的话 modpost 能过、insmod 会报 "Unknown symbol"，模块整个加载不了。
+ * 两个都写上，不管设备是哪个变体都能用；多写一个不存在的 namespace 不会报错。
+ */
+MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
 MODULE_VERSION("0.7");
