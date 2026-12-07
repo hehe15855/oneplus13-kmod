@@ -220,6 +220,8 @@ static int tcp_pre(struct kprobe *p, struct pt_regs *regs)
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	s->count = (on_tcp && m) ? m->count : 0;
+	if (log_hits)
+		pr_info(DRV ": tcp_pre m=%px count=%zu", m, m ? (size_t)m->count : 0);
 	return 0;
 }
 
@@ -238,12 +240,21 @@ static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags
 	if (!uid_is_app())
 		return;
 	/* 69A2 = 27042, 69A3 = 27043 */
+	if (log_hits)
+		pr_info(DRV ": tcp hit uid_app=%d start=%zu count=%zu len=%zu",
+			uid_is_app() ? 1 : 0, start, (size_t)m->count, len);
 	if (!has_sus(m->buf + start, len) &&
 	    !has_token(m->buf + start, len, "69A2", 4) &&
 	    !has_token(m->buf + start, len, "69A3", 4))
 		return;
-	/* 整行回退：这行不进 buf */
+	/* 整行回退：把这一段从缓冲区彻底抹掉 */
 	m->count = start;
+	if (m->buf && start < m->size) {
+		m->buf[start] = 0;
+		memset(m->buf + start, 0, m->size - start);
+	}
+	if (log_hits)
+		pr_info(DRV ": tcp HIDDEN line, count now %zu", (size_t)m->count);
 	atomic64_inc(&n_tcp);
 }
 
