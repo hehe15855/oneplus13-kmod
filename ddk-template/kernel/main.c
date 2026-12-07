@@ -559,8 +559,8 @@ static unsigned long __maybe_unused kp_lookup(const char *name)
  *   1) kallsyms_lookup_name / aarch64_insn_patch_text 都不在 __ksymtab，链接不了；
  *   2) 用 kprobe 去挂 kallsyms_lookup_name 会自陷 —— register_kprobe 内部
  *      就调它，等于在依赖函数上插断点，v1.0 实测直接 panic；
- *   3) filp_open 不在 Module.symvers 里，但 filp_open_block 是 EXPORT_SYMBOL_GPL，
- *      功能一样，能链接。
+ *   3) filp_open 不在 Module.symvers 里，系统 insmod 会报 Unknown symbol；
+ *      但 ksud insmod 带 kallsyms access，能解析它（v0.6 已验证）。
  * 所以：filp_open_block + kernel_read 读那张表，自己解析。这一步只在 init
  * 里发生一次，之后不留任何 /proc 可见项。
  */
@@ -577,7 +577,7 @@ static unsigned long proc_lookup(const char *name)
 	buf = kmalloc(8192, GFP_KERNEL);
 	if (!buf)
 		return 0;
-	f = filp_open_block("/proc/kallsyms", O_RDONLY, 0);
+	f = filp_open("/proc/kallsyms", O_RDONLY, 0);
 	if (IS_ERR(f)) {
 		kfree(buf);
 		return 0;
@@ -1338,4 +1338,4 @@ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("1.1");
+MODULE_VERSION("1.2");
