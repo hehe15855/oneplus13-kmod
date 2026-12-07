@@ -553,16 +553,12 @@ static unsigned long __maybe_unused kp_lookup(const char *name)
 }
 
 /*
- * 符号查找：读 /proc/kallsyms。
+ * 运行时取符号地址 —— 不走 EXPORT，也就不挑内核。
  *
- * 三条硬约束逼出来的唯一解：
- *   1) kallsyms_lookup_name / aarch64_insn_patch_text 都不在 __ksymtab，链接不了；
- *   2) 用 kprobe 去挂 kallsyms_lookup_name 会自陷 —— register_kprobe 内部
- *      就调它，等于在依赖函数上插断点，v1.0 实测直接 panic；
- *   3) filp_open 不在 Module.symvers 里，系统 insmod 会报 Unknown symbol；
- *      但 ksud insmod 带 kallsyms access，能解析它（v0.6 已验证）。
- * 所以：filp_open_block + kernel_read 读那张表，自己解析。这一步只在 init
- * 里发生一次，之后不留任何 /proc 可见项。
+ * 为什么不用 kallsyms_lookup_name：那个符号在 GKI 上不导出，链接就死了。
+ * 为什么不用 kallsyms_on_each_symbol：同样不导出。
+ * 所以直接读 /proc/kallsyms：filp_open / kernel_read / filp_close 都导出，
+ * 而且这一步只在 init 里发生一次，不留任何 /proc 可见项。
  */
 static unsigned long proc_lookup(const char *name)
 {
@@ -572,8 +568,9 @@ static unsigned long proc_lookup(const char *name)
 	unsigned long addr = 0;
 	size_t namelen = strlen(name);
 	ssize_t n;
-	char *line, *next;
+	int carry = 0;
 
+	/* 4096 字节不能放栈上：内核栈只有 16K，-Wframe-larger-than 也不放行 */
 	buf = kmalloc(8192, GFP_KERNEL);
 	if (!buf)
 		return 0;
@@ -582,13 +579,33 @@ static unsigned long proc_lookup(const char *name)
 		kfree(buf);
 		return 0;
 	}
-	while ((n = kernel_read(f, buf, 8191, &pos)) > 0) {
-		buf[n] = 0;
+
+	/* 按块读，但一块的最后一行可能被切断 —— 留在 buffer 开头，与下一块拼起来。
+	 * 不处理的话，正好跨边界的那个符号会被读成半截名字，查不到。 */
+	while ((n = kernel_read(f, buf + carry, 8191 - carry, &pos)) > 0) {
+		char *line, *next, *lastnl;
+
+		buf[carry + n] = 0;
+		lastnl = strrchr(buf, '\n');
+		if (!lastnl) {
+			/* 整块没有换行：极长的行，丢掉防止死循环 */
+			if (carry + n > 4096)
+				carry = 0;
+			else
+				carry += n;
+			continue;
+		}
+		carry = (buf + carry + n) - (lastnl + 1);
+		memmove(buf, lastnl + 1, carry);
+		*lastnl = 0;
+
 		for (line = buf; line && *line; line = next) {
 			char *sp1, *sp2, *eol;
+
 			next = strchr(line, '\n');
 			if (next)
 				*next++ = 0;
+			/* 格式：<16 位十六进制地址> <类型> <名字> */
 			sp1 = strchr(line, ' ');
 			if (!sp1)
 				continue;
@@ -596,10 +613,8 @@ static unsigned long proc_lookup(const char *name)
 			if (!sp2)
 				continue;
 			sp2++;
-			/* 先确认这一行的符号名长度正好等于 namelen，再比较。
-			 * 直接 sp2 + namelen 去取 *eol 会在缓冲区尾部越界读。 */
-			eol = sp2 + strlen(sp2);
-			if ((size_t)(eol - sp2) != namelen)
+			eol = sp2 + namelen;
+			if (*eol != 0 && *eol != '\t')
 				continue;
 			if (namelen && !strncmp(sp2, name, namelen)) {
 				if (!kstrtoul(line, 16, &addr))
@@ -1338,4 +1353,4 @@ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("1.2");
+MODULE_VERSION("1.3");
