@@ -522,22 +522,6 @@ long ih_attr_handler(const struct pt_regs *regs);
  * /sys/kernel/debug/kprobes/list 留下一瞬的痕迹。遍历法两者都没有。
  * 注意：susfs 过滤的只是 /proc/kallsyms 的显示，不影响内核内部这张表。
  */
-struct ih_find {
-	const char *name;
-	unsigned long addr;
-};
-
-static int ih_find_cb(void *data, const char *name, unsigned long addr)
-{
-	struct ih_find *f = data;
-
-	if (!strcmp(name, f->name)) {
-		f->addr = addr;
-		return 1;   /* 非 0 = 停 */
-	}
-	return 0;
-}
-
 
 /*
  * 运行时取符号地址 —— 不走 EXPORT，也就不挑内核。
@@ -732,22 +716,6 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	h->installed = true;
 	pr_info(DRV ": ihook %s installed at %px -> %px\n", sym, h->target, replace);
 	return 0;
-}
-
-static int ih_remove(struct ihook *h)
-{
-	int ret = 0;
-
-	if (!h->installed)
-		return 0;
-	if (ih_write4(h->target, h->backup)) {
-		pr_info(DRV ": ihook %s restore FAILED\n", h->sym);
-		ret = -EIO;
-	} else {
-		h->installed = false;
-		pr_info(DRV ": ihook %s restored\n", h->sym);
-	}
-	return ret;
 }
 
 /* handler 返回 0 = 交给原函数；非 0 = 直接把这个值返回给调用者。
