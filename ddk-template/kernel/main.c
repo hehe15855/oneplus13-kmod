@@ -267,6 +267,18 @@ enum { HIT_NONE = 0, HIT_KILL, HIT_TKILL, HIT_TGKILL, HIT_ATTR };
 static DEFINE_PER_CPU(unsigned int, hit_kind);
 
 /* RCU 下逐个字节读 comm：task_struct 不会因为我们读它而消失 */
+static void read_comm(struct task_struct *t, char *out)
+{
+	int i;
+
+	for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+		out[i] = READ_ONCE(t->comm[i]);
+		if (!out[i])
+			break;
+	}
+	out[i] = 0;
+}
+
 static bool vpid_is_ours(pid_t nr)
 {
 	struct pid *p;
@@ -283,12 +295,7 @@ static bool vpid_is_ours(pid_t nr)
 	rcu_read_lock();
 	t = pid_task(p, PIDTYPE_PID);
 	if (t) {
-		for (i = 0; i < TASK_COMM_LEN - 1; i++) {
-			comm[i] = READ_ONCE(t->comm[i]);
-			if (!comm[i])
-				break;
-		}
-		comm[i] = 0;
+		read_comm(t, comm);
 		hit = has_sus(comm, strlen(comm));
 	}
 	rcu_read_unlock();
@@ -750,6 +757,7 @@ long ih_attr_handler(const struct pt_regs *regs)
 }
 
 static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr;
+static struct ihook ih_prctl_h, ih_fill_h;
 
 static int ihook_init(void)
 {
@@ -895,6 +903,289 @@ static void self_hide_exit(void)
 		unregister_kprobe(&kp_ksym);
 }
 
+
+/* ---------- 9. /proc/net/unix：吞掉 adbd 的 socket ---------- */
+/*
+ * 检测方判断「机器在被调试」，最直接的一条就是 /proc/net/unix 里有没有
+ * adbd 的 socket（抽象名 @adb，或文件 socket /dev/socket/adbd）。
+ * 属性那条路（init.svc.adbd / ro.debuggable）在内核碰不到，那是 userspace。
+ */
+static bool on_adb = true;
+module_param(on_adb, bool, 0644);
+static atomic64_t n_adb;
+
+static int unix_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct seq_file *m = (struct seq_file *)regs->regs[0];
+	struct saved_ctx *s = this_cpu_ptr(&ctx);
+
+	s->count = m ? m->count : 0;
+	return 0;
+}
+
+static void unix_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	struct seq_file *m = (struct seq_file *)regs->regs[0];
+	struct saved_ctx *s = this_cpu_ptr(&ctx);
+	size_t start, len;
+
+	if (!on_adb || !m || !m->buf)
+		return;
+	start = s->count;
+	if (m->count <= start)
+		return;
+	len = m->count - start;
+	if (!uid_is_app())
+		return;
+	if (!has_token(m->buf + start, len, "@adb", 4) &&
+	    !has_token(m->buf + start, len, "adbd", 4))
+		return;
+	m->count = start;
+	atomic64_inc(&n_adb);
+}
+
+static struct kprobe kp_unix = { .symbol_name = "unix_seq_show",
+				 .pre_handler = unix_pre,
+				 .post_handler = unix_post };
+
+
+static bool on_hide_proc = true;
+module_param(on_hide_proc, bool, 0644);
+
+/* ---------- 10. 访问通道（学 LinYu 的 supercall，但不建 /dev 节点） ---------- */
+/*
+ * LinYu 走 supercall + task_work_add，不建字符设备 —— /dev 节点本身就是痕迹。
+ * 我们走 prctl：option 是 int，1..71 是标准值，用一个高位魔数当入口，
+ * hook __arm64_sys_prctl，识别到就自己处理，否则放行。
+ *
+ * 用户态：syscall(SYS_prctl, MYMOD_MAGIC, cmd, arg, 0, 0)
+ */
+#define MYMOD_MAGIC 0x4D794D64   /* 'MyMd' */
+#define MC_STATUS   1
+#define MC_SWITCH   2
+#define MC_HIDEPID  3
+
+struct mymod_status {
+	u32 ver;
+	u32 flags;
+	u64 n_map, n_comm, n_stat, n_tcp, n_kill, n_attr, n_self, n_adb, n_hidepro;
+	u32 ihook_cnt;
+	u32 hide_pids;
+};
+
+#define HIDE_MAX 64
+static pid_t hide_pids[HIDE_MAX];
+static int hide_pid_cnt;
+static DEFINE_SPINLOCK(hide_lock);
+static atomic64_t n_hidepro;
+
+static bool pid_in_table(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < hide_pid_cnt; i++)
+		if (hide_pids[i] == pid)
+			return true;
+	return false;
+}
+
+static long m_status(unsigned long uarg)
+{
+	struct mymod_status st;
+
+	memset(&st, 0, sizeof(st));
+	st.ver = 2;
+	st.flags = (on_maps ? 1u : 0u) | (on_comm ? 2u : 0u) |
+		   (on_status ? 4u : 0u) | (on_tcp ? 8u : 0u) |
+		   (on_kill ? 16u : 0u) | (on_attr ? 32u : 0u) |
+		   (on_hide_self ? 64u : 0u) | (on_adb ? 128u : 0u) |
+		   (on_hide_proc ? 256u : 0u) |
+		   ((ih_patch_arr && on_ihook) ? 512u : 0u);
+	st.n_map = atomic64_read(&n_map);
+	st.n_comm = atomic64_read(&n_comm);
+	st.n_stat = atomic64_read(&n_stat);
+	st.n_tcp = atomic64_read(&n_tcp);
+	st.n_kill = atomic64_read(&n_kill);
+	st.n_attr = atomic64_read(&n_attr);
+	st.n_self = atomic64_read(&n_self);
+	st.n_adb = atomic64_read(&n_adb);
+	st.n_hidepro = atomic64_read(&n_hidepro);
+	st.ihook_cnt = (ih_kill.installed ? 1u : 0u) + (ih_tkill.installed ? 1u : 0u) +
+		       (ih_tgkill.installed ? 1u : 0u) + (ih_attr.installed ? 1u : 0u);
+	st.hide_pids = (u32)hide_pid_cnt;
+	if (copy_to_user((void __user *)uarg, &st, sizeof(st)))
+		return -EFAULT;
+	return 0;
+}
+
+static long m_switch(unsigned long arg)
+{
+	u32 field = (u32)(arg >> 16);
+	bool v = (arg & 0xFFFF) != 0;
+
+	switch (field) {
+	case 0: on_maps = v; break;
+	case 1: on_comm = v; break;
+	case 2: on_status = v; break;
+	case 3: on_tcp = v; break;
+	case 4: on_kill = v; break;
+	case 5: on_attr = v; break;
+	case 6: on_hide_self = v; break;
+	case 7: on_adb = v; break;
+	case 8: on_hide_proc = v; break;
+	default: return -EINVAL;
+	}
+	return 0;
+}
+
+long ih_prctl_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	int option, cmd;
+	unsigned long arg3;
+
+	if (!r)
+		return 0;
+	if ((int)r->regs[0] != MYMOD_MAGIC)
+		return 0;
+	/* 只有 root/system 能走这条通道；app 调了直接当非法参数打发，
+	 * 否则任何应用都能 MC_SWITCH 把隐藏关掉 */
+	if (uid_is_app())
+		return -EPERM;
+	cmd = (int)r->regs[1];
+	arg3 = (unsigned long)r->regs[2];
+
+	switch (cmd) {
+	case MC_STATUS:
+		return m_status(arg3);
+	case MC_SWITCH:
+		return m_switch(arg3);
+	case MC_HIDEPID:
+		{
+			unsigned long fl;
+			long ret = 0;
+
+			if ((long)arg3 <= 0)
+				return -EINVAL;
+			spin_lock_irqsave(&hide_lock, fl);
+			if (hide_pid_cnt >= HIDE_MAX)
+				ret = -ENOSPC;
+			else
+				hide_pids[hide_pid_cnt++] = (pid_t)arg3;
+			spin_unlock_irqrestore(&hide_lock, fl);
+			return ret;
+		}
+	default:
+		return -EINVAL;
+	}
+}
+
+/* ---------- 11. 进程隐藏（filldir64） ---------- */
+/*
+ * LinYu 用 proc_pid_readdir replay；我们直接挂 filldir64 —— 目录项写进
+ * user buffer 的最后一站，拦住就等于没出现过，不用回退 ctx->pos，也就没有死循环。
+ * thunk 约定：handler 返回 0 = 走原函数；返回 1 = 吞掉（直接返回 0）
+ */
+static bool name_is_hidden(const char *name, int namlen)
+{
+	char buf[16];
+	pid_t pid;
+	struct pid *p;
+	struct task_struct *t;
+	bool hit = false;
+
+	if (namlen <= 0 || namlen >= (int)sizeof(buf))
+		return false;
+	memcpy(buf, name, namlen);
+	buf[namlen] = 0;
+	if (kstrtoint(buf, 10, &pid) || pid <= 0)
+		return false;
+	if (pid_in_table(pid))
+		return true;
+	rcu_read_lock();
+	p = find_vpid(pid);
+	if (p) {
+		t = pid_task(p, PIDTYPE_PID);
+		if (t) {
+			char comm[TASK_COMM_LEN];
+			int i;
+
+			read_comm(t, comm);
+			hit = has_sus(comm, strlen(comm)) || !strncmp(comm, "adb", 3);
+		}
+	}
+	rcu_read_unlock();
+	return hit;
+}
+
+long ih_filldir_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	const char *name;
+	int namlen;
+
+	if (!on_hide_proc || !r || !uid_is_app())
+		return 0;
+	name = (const char *)r->regs[1];
+	namlen = (int)r->regs[2];
+	if (!name || namlen <= 0)
+		return 0;
+	if (!name_is_hidden(name, namlen))
+		return 0;
+	atomic64_inc(&n_hidepro);
+	return 1;
+}
+
+void *ih_prctl_ptr   __attribute__((used));
+void *ih_filldir_ptr __attribute__((used));
+extern void ih_prctl_thunk(void);
+extern void ih_filldir_thunk(void);
+__asm__(
+	".text\n"
+	".global ih_prctl_thunk\n"
+	"ih_prctl_thunk:\n"
+	"  stp x0, x1, [sp, #-16]!\n"
+	"  stp x2, x3, [sp, #-16]!\n"
+	"  stp x4, x5, [sp, #-16]!\n"
+	"  stp x6, x7, [sp, #-16]!\n"
+	"  stp x29, x30, [sp, #-16]!\n"
+	"  mov x29, sp\n"
+	"  bl  ih_prctl_handler\n"
+	"  mov x9, x0\n"
+	"  ldp x29, x30, [sp], #16\n"
+	"  ldp x6, x7, [sp], #16\n"
+	"  ldp x4, x5, [sp], #16\n"
+	"  ldp x2, x3, [sp], #16\n"
+	"  ldp x0, x1, [sp], #16\n"
+	"  cbnz x9, 1f\n"
+	"  adrp x16, ih_prctl_ptr\n"
+	"  ldr  x16, [x16, #:lo12:ih_prctl_ptr]\n"
+	"  br   x16\n"
+	"1: mov x0, x9\n"
+	"  ret\n"
+	".global ih_filldir_thunk\n"
+	"ih_filldir_thunk:\n"
+	"  stp x0, x1, [sp, #-16]!\n"
+	"  stp x2, x3, [sp, #-16]!\n"
+	"  stp x4, x5, [sp, #-16]!\n"
+	"  stp x6, x7, [sp, #-16]!\n"
+	"  stp x29, x30, [sp, #-16]!\n"
+	"  mov x29, sp\n"
+	"  bl  ih_filldir_handler\n"
+	"  mov x9, x0\n"
+	"  ldp x29, x30, [sp], #16\n"
+	"  ldp x6, x7, [sp], #16\n"
+	"  ldp x4, x5, [sp], #16\n"
+	"  ldp x2, x3, [sp], #16\n"
+	"  ldp x0, x1, [sp], #16\n"
+	"  cbz x9, 2f\n"
+	"  mov x0, #0\n"
+	"  ret\n"
+	"2: adrp x16, ih_filldir_ptr\n"
+	"  ldr  x16, [x16, #:lo12:ih_filldir_ptr]\n"
+	"  br   x16\n"
+);
+
 /* ---------- 注册 ---------- */
 static struct kprobe kp_maps = { .symbol_name = "show_map_vma", .pre_handler = maps_pre, .post_handler = maps_post };
 static struct kprobe kp_comm = { .symbol_name = "proc_task_name", .pre_handler = comm_pre, .post_handler = comm_post };
@@ -913,7 +1204,7 @@ static struct kobject *mymod_parent_backup;
 
 static int __init mymod_init(void)
 {
-	int r1, r2, r3, r4, r5, r6, r7, r8, r9, r10;
+	int r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11;
 	r1 = register_kprobe(&kp_maps);
 	r2 = register_kprobe(&kp_comm);
 	r3 = register_kprobe(&kp_stat);
@@ -923,8 +1214,17 @@ static int __init mymod_init(void)
 	/* 先试 inline hook：装上的就不再注册 kprobe —— /sys/kernel/debug/kprobes/list
 	 * 里看不到它，也没有单步异常的时序。装不上的才退回 kprobe。
 	 */
+	r11 = register_kprobe(&kp_unix);
 	if (on_ihook)
 		ihook_init();
+	/* 访问通道 + 进程隐藏：都靠 inline hook（kprobe 拦不住"什么都不写"） */
+	if (ih_patch_arr) {
+		ih_install(&ih_prctl_h, &ih_prctl_ptr, "__arm64_sys_prctl",
+			   (void *)ih_prctl_thunk);
+		if (on_hide_proc)
+			ih_install(&ih_fill_h, &ih_filldir_ptr, "filldir64",
+				   (void *)ih_filldir_thunk);
+	}
 	r7  = ih_kill.installed   ? 0 : register_kprobe(&kp_kill);
 	r8  = ih_tkill.installed  ? 0 : register_kprobe(&kp_tkill);
 	r9  = ih_tgkill.installed ? 0 : register_kprobe(&kp_tgkill);
@@ -948,6 +1248,7 @@ static void __exit mymod_exit(void)
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 	self_hide_exit();
+	unregister_kprobe(&kp_unix);
 	if (ihook_exit())
 		pr_err(DRV ": some ihooks left patched\n");
 	unregister_kprobe(&kp_attr);
