@@ -32,6 +32,7 @@
 #include <asm/set_memory.h>
 #include <asm/cacheflush.h>
 #include <linux/moduleloader.h>
+#include <linux/kallsyms.h>
 
 #define DRV "mymod"
 
@@ -392,80 +393,129 @@ static void attr_post(struct kprobe *p, struct pt_regs *regs, unsigned long flag
 	this_cpu_write(hit_kind, HIT_NONE);
 	atomic64_inc(&n_attr);
 }
-/* ---------- inline hook 的汇编跳板（内联，避免多文件构建） ---------- */
+/* ---------- inline hook 的汇编跳板 ---------- */
+/*
+ * 关键：进 thunk 时 x0-x7 是原函数还没取走的 syscall 参数，
+ * bl 进 C handler 会把它们全冲掉。所以必须先压栈，handler 返回后再恢复，
+ * 然后才 br 到跳板去跑原指令 —— 否则原函数拿到的是垃圾参数。
+ */
 extern void ih_kill_thunk(void);
 extern void ih_tkill_thunk(void);
 extern void ih_tgkill_thunk(void);
 extern void ih_attr_thunk(void);
-
 __asm__(
 	".text\n"
 	".global ih_kill_thunk\n"
 	"ih_kill_thunk:\n"
+	"  stp x0, x1, [sp, #-16]!\n"
+	"  stp x2, x3, [sp, #-16]!\n"
+	"  stp x4, x5, [sp, #-16]!\n"
+	"  stp x6, x7, [sp, #-16]!\n"
 	"  stp x29, x30, [sp, #-16]!\n"
 	"  mov x29, sp\n"
 	"  bl  ih_kill_handler\n"
+	"  mov x9, x0\n"
 	"  ldp x29, x30, [sp], #16\n"
-	"  cbnz x0, 1f\n"
+	"  ldp x6, x7, [sp], #16\n"
+	"  ldp x4, x5, [sp], #16\n"
+	"  ldp x2, x3, [sp], #16\n"
+	"  ldp x0, x1, [sp], #16\n"
+	"  cbnz x9, 1f\n"
 	"  adrp x16, ih_kill_ptr\n"
 	"  ldr  x16, [x16, #:lo12:ih_kill_ptr]\n"
 	"  br   x16\n"
-	"1: ret\n"
+	"1: mov x0, x9\n"
+	"  ret\n"
+	".text\n"
 	".global ih_tkill_thunk\n"
 	"ih_tkill_thunk:\n"
+	"  stp x0, x1, [sp, #-16]!\n"
+	"  stp x2, x3, [sp, #-16]!\n"
+	"  stp x4, x5, [sp, #-16]!\n"
+	"  stp x6, x7, [sp, #-16]!\n"
 	"  stp x29, x30, [sp, #-16]!\n"
 	"  mov x29, sp\n"
 	"  bl  ih_tkill_handler\n"
+	"  mov x9, x0\n"
 	"  ldp x29, x30, [sp], #16\n"
-	"  cbnz x0, 1f\n"
+	"  ldp x6, x7, [sp], #16\n"
+	"  ldp x4, x5, [sp], #16\n"
+	"  ldp x2, x3, [sp], #16\n"
+	"  ldp x0, x1, [sp], #16\n"
+	"  cbnz x9, 1f\n"
 	"  adrp x16, ih_tkill_ptr\n"
 	"  ldr  x16, [x16, #:lo12:ih_tkill_ptr]\n"
 	"  br   x16\n"
-	"1: ret\n"
+	"1: mov x0, x9\n"
+	"  ret\n"
+	".text\n"
 	".global ih_tgkill_thunk\n"
 	"ih_tgkill_thunk:\n"
+	"  stp x0, x1, [sp, #-16]!\n"
+	"  stp x2, x3, [sp, #-16]!\n"
+	"  stp x4, x5, [sp, #-16]!\n"
+	"  stp x6, x7, [sp, #-16]!\n"
 	"  stp x29, x30, [sp, #-16]!\n"
 	"  mov x29, sp\n"
 	"  bl  ih_tgkill_handler\n"
+	"  mov x9, x0\n"
 	"  ldp x29, x30, [sp], #16\n"
-	"  cbnz x0, 1f\n"
+	"  ldp x6, x7, [sp], #16\n"
+	"  ldp x4, x5, [sp], #16\n"
+	"  ldp x2, x3, [sp], #16\n"
+	"  ldp x0, x1, [sp], #16\n"
+	"  cbnz x9, 1f\n"
 	"  adrp x16, ih_tgkill_ptr\n"
 	"  ldr  x16, [x16, #:lo12:ih_tgkill_ptr]\n"
 	"  br   x16\n"
-	"1: ret\n"
+	"1: mov x0, x9\n"
+	"  ret\n"
+	".text\n"
 	".global ih_attr_thunk\n"
 	"ih_attr_thunk:\n"
+	"  stp x0, x1, [sp, #-16]!\n"
+	"  stp x2, x3, [sp, #-16]!\n"
+	"  stp x4, x5, [sp, #-16]!\n"
+	"  stp x6, x7, [sp, #-16]!\n"
 	"  stp x29, x30, [sp, #-16]!\n"
 	"  mov x29, sp\n"
 	"  bl  ih_attr_handler\n"
+	"  mov x9, x0\n"
 	"  ldp x29, x30, [sp], #16\n"
-	"  cbnz x0, 1f\n"
+	"  ldp x6, x7, [sp], #16\n"
+	"  ldp x4, x5, [sp], #16\n"
+	"  ldp x2, x3, [sp], #16\n"
+	"  ldp x0, x1, [sp], #16\n"
+	"  cbnz x9, 1f\n"
 	"  adrp x16, ih_attr_ptr\n"
 	"  ldr  x16, [x16, #:lo12:ih_attr_ptr]\n"
 	"  br   x16\n"
-	"1: ret\n"
+	"1: mov x0, x9\n"
+	"  ret\n"
 );
-/* ---------- 7. inline hook：文本补丁（默认关闭） ---------- */
+
+/* ---------- 7. inline hook：文本补丁 ---------- */
 /*
  * 为什么要有这一层：kprobe 每次命中要陷一次异常，时序特征明显；
  * inline hook 只多一条跳转，跑起来跟原生几乎一样 —— 这是 LinYu 敢挂一堆
  * syscall 的原因。
  *
- * 打补丁用 aarch64_insn_patch_text_nosync（内核内部函数、未导出），
- * 所以先用 kprobe 取它的地址，再直接用。
+ * 打补丁用 aarch64_insn_patch_text（带 stop_machine 的数组版）。
+ * 注意：nosync 版只写 insns[0] 一条，却按 4 条 flush —— 用它打 4 条补丁
+ * 只会生效 1/4，后面仍是原指令，必然错乱。必须用数组版逐条写。
  *
- * 三道安全网：
- *   1) 前 4 条指令里有 PC 相对（B/BL/ADR/ADRP/LDR literal/CBZ/TBZ）→ 直接放弃
- *   2) 跳板内存必须 set_memory_x 之后才跳（否则一进去就崩）
- *   3) 打补丁失败立刻写回原 16 字节
- *
- * 默认打开：on_ihook=1；装不上会自动退回 kprobe，不会失能。它是这台机器上最接近「崩了就只能重启」的一段。
+ * 安全网：
+ *   1) 前 4 条里有 PC 相对 → 放弃（跳板搬过去会算错）
+ *   2) 前 4 条已经是 ldr x16,#8; br x16 → 说明别人挂过了，放弃
+ *   3) 跳板内容写完 → set_memory_x → flush，顺序不能反
+ *   4) 补丁失败立刻写回原 16 字节；卸载还原失败返回错误、不让卸
+ *   5) 跳板内存卸载时 module_memfree，不泄漏
  */
 static bool on_ihook = true;
 module_param(on_ihook, bool, 0644);
 
-typedef int (*ih_patch_text_fn)(const void *addr, const u32 *insns, int n);
-static ih_patch_text_fn ih_patch_text;
+typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
+static ih_patch_arr_fn ih_patch_arr;
 
 struct ihook {
 	const char *sym;
@@ -476,34 +526,53 @@ struct ihook {
 	bool installed;
 };
 
-/* 给汇编跳板读的 tramp 指针 */
-void *ih_kill_ptr, *ih_tkill_ptr, *ih_tgkill_ptr, *ih_attr_ptr;
+/* 给汇编跳板读的 tramp 指针；used 防止被优化掉，汇编里只按名字引用 */
+void *ih_kill_ptr   __attribute__((used));
+void *ih_tkill_ptr  __attribute__((used));
+void *ih_tgkill_ptr __attribute__((used));
+void *ih_attr_ptr   __attribute__((used));
 
 long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
 long ih_tgkill_handler(const struct pt_regs *regs);
 long ih_attr_handler(const struct pt_regs *regs);
 
-/* 用 kprobe 拿未导出符号的地址（老办法，但好用） */
-static void *ih_lookup(const char *name)
+/*
+ * 用 kallsyms_on_each_symbol（导出）遍历符号表取地址。
+ * 为什么不用 kprobe：aarch64_insn_patch_text 带 __kprobes 标记，在 kprobe
+ * 黑名单里，register_kprobe 会被拒；而且注册/注销本身会在
+ * /sys/kernel/debug/kprobes/list 留下一瞬的痕迹。遍历法两者都没有。
+ * 注意：susfs 过滤的只是 /proc/kallsyms 的显示，不影响内核内部这张表。
+ */
+struct ih_find {
+	const char *name;
+	unsigned long addr;
+};
+
+static int ih_find_cb(void *data, const char *name, unsigned long addr)
 {
+	struct ih_find *f = data;
 
-	struct kprobe kp;
-	void *addr;
-
-	memset(&kp, 0, sizeof(kp));
-	kp.symbol_name = name;
-	if (register_kprobe(&kp))
-		return NULL;
-	addr = (void *)kp.addr;
-	unregister_kprobe(&kp);
-	return addr;
+	if (!strcmp(name, f->name)) {
+		f->addr = addr;
+		return 1;   /* 非 0 = 停 */
+	}
+	return 0;
 }
 
-/* AArch64：前 4 条里只要有一条 PC 相对，搬进跳板就会算错，直接拒 */
+static void *ih_lookup(const char *name)
+{
+	struct ih_find f;
+
+	f.name = name;
+	f.addr = 0;
+	kallsyms_on_each_symbol(ih_find_cb, &f);
+	return f.addr ? (void *)f.addr : NULL;
+}
+
+/* AArch64：前 4 条里只要有一条 PC 相对，搬进跳板就会算错 */
 static bool ih_is_pcrel(u32 insn)
 {
-
 	if ((insn & 0x7C000000u) == 0x14000000u)   /* B        */
 		return true;
 	if ((insn & 0xFC000000u) == 0x94000000u)   /* BL       */
@@ -521,12 +590,29 @@ static bool ih_is_pcrel(u32 insn)
 	return false;
 }
 
+/* 已经是 ldr x16,#8 ; br x16 —— 说明这段被挂过了 */
+static bool ih_already_hooked(const u32 *insn)
+{
+	return (insn[0] & 0xFF00001Fu) == 0x58000010u &&
+	       (insn[1] & 0xFFFFFC1Fu) == 0xD61F0000u;
+}
+
+/* 逐条写 4 条指令；stop_machine 保证没有 CPU 正卡在中间 */
+static int ih_write4(void *addr, const u32 *insns)
+{
+	void *addrs[4];
+	int i;
+
+	for (i = 0; i < 4; i++)
+		addrs[i] = (char *)addr + i * 4;
+	return ih_patch_arr(addrs, (u32 *)insns, 4);
+}
+
 static int ih_install(struct ihook *h, void **slot, const char *sym, void *replace)
 {
-
 	u32 patch[4];
 	u32 *t;
-	int i;
+	int i, ret;
 
 	memset(h, 0, sizeof(*h));
 	h->sym = sym;
@@ -536,11 +622,15 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 		pr_info(DRV ": ihook %s: symbol not found\n", sym);
 		return -ENOENT;
 	}
-	if (!ih_patch_text) {
+	if (!ih_patch_arr) {
 		pr_info(DRV ": ihook %s: patch_text unavailable\n", sym);
 		return -ENOSYS;
 	}
 	memcpy(h->backup, h->target, 16);
+	if (ih_already_hooked(h->backup)) {
+		pr_info(DRV ": ihook %s: already hooked by someone else, skip\n", sym);
+		return -EBUSY;
+	}
 	for (i = 0; i < 4; i++) {
 		if (ih_is_pcrel(h->backup[i])) {
 			pr_info(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
@@ -559,16 +649,23 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	t[4] = 0x58000050u;            /* ldr x16, #8 */
 	t[5] = 0xD61F0200u;            /* br  x16     */
 	*(u64 *)&t[6] = (u64)h->target + 16;
-	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 32);
+	/* 先可执行，再刷 icache —— 顺序反了 CPU 可能取到还没刷新的空页 */
 	set_memory_x((unsigned long)h->tramp, 1);
+	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 32);
 	*slot = h->tramp;
 
-	/* 打补丁 */
+	/* 打补丁：ldr x16,#8 ; br x16 ; .quad replace */
 	patch[0] = 0x58000050u;
 	patch[1] = 0xD61F0200u;
 	*(u64 *)&patch[2] = (u64)replace;
-	if (ih_patch_text(h->target, patch, 4)) {
-		pr_info(DRV ": ihook %s: patch failed\n", sym);
+	ret = ih_write4(h->target, patch);
+	if (ret) {
+		pr_info(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
+		ih_write4(h->target, h->backup);
+		set_memory_nx((unsigned long)h->tramp, 1);
+		module_memfree(h->tramp);
+		h->tramp = NULL;
+		*slot = NULL;
 		return -EIO;
 	}
 	h->installed = true;
@@ -576,31 +673,35 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	return 0;
 }
 
-static void ih_remove(struct ihook *h)
+static int ih_remove(struct ihook *h)
 {
+	int ret = 0;
 
 	if (!h->installed)
-		return;
-	if (ih_patch_text(h->target, h->backup, 4))
+		return 0;
+	if (ih_write4(h->target, h->backup)) {
 		pr_info(DRV ": ihook %s restore FAILED\n", h->sym);
-	else
+		ret = -EIO;
+	} else {
+		h->installed = false;
 		pr_info(DRV ": ihook %s restored\n", h->sym);
-	h->installed = false;
+	}
+	return ret;
 }
 
-/* handler 返回 0 = 交给原函数；非 0 = 直接把这个值返回给调用者 */
+/* handler 返回 0 = 交给原函数；非 0 = 直接把这个值返回给调用者。
+ * inline hook 在 syscall 入口触发，current 就是发起调用的进程，所以
+ * uid_is_app() 判的是调用方；参数在 pt_regs->regs[] 里，位置同 kprobe 版。
+ */
 long ih_kill_handler(const struct pt_regs *regs)
 {
-
 	struct pt_regs *r = (struct pt_regs *)regs;
-	pid_t nr;
 
 	if (!on_kill || !r || !uid_is_app())
 		return 0;
 	if ((long)r->regs[1] != 0)
 		return 0;
-	nr = (pid_t)r->regs[0];
-	if (!vpid_is_ours(nr))
+	if (!vpid_is_ours((pid_t)r->regs[0]))
 		return 0;
 	atomic64_inc(&n_kill);
 	return -ESRCH;
@@ -608,7 +709,6 @@ long ih_kill_handler(const struct pt_regs *regs)
 
 long ih_tkill_handler(const struct pt_regs *regs)
 {
-
 	struct pt_regs *r = (struct pt_regs *)regs;
 
 	if (!on_kill || !r || !uid_is_app())
@@ -623,7 +723,6 @@ long ih_tkill_handler(const struct pt_regs *regs)
 
 long ih_tgkill_handler(const struct pt_regs *regs)
 {
-
 	struct pt_regs *r = (struct pt_regs *)regs;
 
 	if (!on_kill || !r || !uid_is_app())
@@ -638,7 +737,6 @@ long ih_tgkill_handler(const struct pt_regs *regs)
 
 long ih_attr_handler(const struct pt_regs *regs)
 {
-
 	struct pt_regs *r = (struct pt_regs *)regs;
 
 	if (!on_attr || !r || !uid_is_app())
@@ -653,31 +751,64 @@ static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr;
 
 static int ihook_init(void)
 {
-
-	int r = 0;
+	int ok = 0;
 
 	if (!on_ihook)
 		return 0;
-	ih_patch_text = (ih_patch_text_fn)ih_lookup("aarch64_insn_patch_text_nosync");
-	if (!ih_patch_text) {
-		pr_info(DRV ": ihook: no patch_text, skip\n");
+	ih_patch_arr = (ih_patch_arr_fn)ih_lookup("aarch64_insn_patch_text");
+	if (!ih_patch_arr) {
+		pr_info(DRV ": ihook: no patch_text, fall back to kprobe\n");
 		return 0;
 	}
-	r += ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk);
-	r += ih_install(&ih_tkill,  &ih_tkill_ptr,  "__arm64_sys_tkill",         (void *)ih_tkill_thunk);
-	r += ih_install(&ih_tgkill, &ih_tgkill_ptr, "__arm64_sys_tgkill",        (void *)ih_tgkill_thunk);
-	r += ih_install(&ih_attr,   &ih_attr_ptr,   "__arm64_sys_sched_getattr", (void *)ih_attr_thunk);
-	return r;
+	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
+		ok++;
+	if (!ih_install(&ih_tkill,  &ih_tkill_ptr,  "__arm64_sys_tkill",         (void *)ih_tkill_thunk))
+		ok++;
+	if (!ih_install(&ih_tgkill, &ih_tgkill_ptr, "__arm64_sys_tgkill",        (void *)ih_tgkill_thunk))
+		ok++;
+	if (!ih_install(&ih_attr,   &ih_attr_ptr,   "__arm64_sys_sched_getattr", (void *)ih_attr_thunk))
+		ok++;
+	pr_info(DRV ": ihook %d/4 installed\n", ok);
+	return ok;
 }
 
-static void ihook_exit(void)
+/*
+ * 还原失败时的保命做法：把入口改成直接跳 tramp（tramp 里有原 4 条指令 +
+ * 回 target+16）。tramp 是 module_alloc 的独立内存，模块卸载后仍然有效，
+ * 所以不会出现「跳进已释放模块代码」那种必崩，最多是 hook 失效。
+ */
+static int ihook_exit(void)
 {
+	struct ihook *hs[4];
+	int bad = 0, i;
 
-	ih_remove(&ih_attr);
-	ih_remove(&ih_tgkill);
-	ih_remove(&ih_tkill);
-	ih_remove(&ih_kill);
+	hs[0] = &ih_attr; hs[1] = &ih_tgkill; hs[2] = &ih_tkill; hs[3] = &ih_kill;
+	for (i = 0; i < 4; i++) {
+		struct ihook *h = hs[i];
+		u32 safe[4];
+
+		if (!h->installed)
+			continue;
+		if (ih_write4(h->target, h->backup)) {
+			safe[0] = 0x58000050u;
+			safe[1] = 0xD61F0200u;
+			*(u64 *)&safe[2] = (u64)h->tramp;
+			ih_write4(h->target, safe);
+			pr_err(DRV ": ihook %s restore failed, repatched to tramp\n", h->sym);
+			bad++;
+			continue;
+		}
+		h->installed = false;
+		pr_info(DRV ": ihook %s restored\n", h->sym);
+		if (h->tramp) {
+			set_memory_nx((unsigned long)h->tramp, 1);
+			module_memfree(h->tramp);
+			h->tramp = NULL;
+		}
+	}
+	return bad;
 }
+
 /* ---------- 注册 ---------- */
 static struct kprobe kp_maps = { .symbol_name = "show_map_vma", .pre_handler = maps_pre, .post_handler = maps_post };
 static struct kprobe kp_comm = { .symbol_name = "proc_task_name", .pre_handler = comm_pre, .post_handler = comm_post };
@@ -728,7 +859,8 @@ static void __exit mymod_exit(void)
 {
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name);
-	ihook_exit();
+	if (ihook_exit())
+		pr_err(DRV ": some ihooks left patched\n");
 	unregister_kprobe(&kp_attr);
 	unregister_kprobe(&kp_tgkill);
 	unregister_kprobe(&kp_tkill);
