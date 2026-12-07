@@ -37,7 +37,6 @@
 #define DRV "mymod"
 
 static bool on_maps = true;
-module_param(on_maps, bool, 0644);
 static bool on_comm = true;
 module_param(on_comm, bool, 0644);
 static bool on_status = true;
@@ -490,7 +489,6 @@ __asm__(
  *   5) 跳板内存卸载时 module_memfree，不泄漏
  */
 static bool on_ihook = false;
-module_param(on_ihook, bool, 0644);
 
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
 static ih_patch_arr_fn ih_patch_arr;
@@ -864,7 +862,6 @@ static int __maybe_unused ihook_exit(void)
  * 是就跳过，不叠加、不破坏。
  */
 static bool on_hide_self = true;
-module_param(on_hide_self, bool, 0644);
 
 static char my_self_name[MODULE_NAME_LEN];
 
@@ -910,7 +907,7 @@ static void self_post(struct kprobe *p, struct pt_regs *regs, unsigned long flag
 static struct kprobe kp_mods = { .symbol_name = "m_show", .post_handler = self_post };
 static struct kprobe kp_ksym = { .symbol_name = "s_show", .post_handler = self_post };
 
-static int __maybe_unused self_hide_init(void)
+static int self_hide_init(void)
 {
 	int a = 0, b = 0;
 
@@ -926,7 +923,7 @@ static int __maybe_unused self_hide_init(void)
 	return (a ? 0 : 1) + (b ? 0 : 1);
 }
 
-static void __maybe_unused self_hide_exit(void)
+static void self_hide_exit(void)
 {
 	if (kp_mods.addr)
 		unregister_kprobe(&kp_mods);
@@ -1240,11 +1237,17 @@ static int __init mymod_init(void)
 	/* 从 sysfs 摘掉 /sys/module/mymod（与 fgetpriority 同做法） */
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
+
+	/* 自身隐藏：/proc/modules(m_show) 与 /proc/kallsyms(s_show) 里不显示 mymod */
+	self_hide_init();
+
 	return 0;
 }
 
 static void __exit mymod_exit(void)
 {
+	self_hide_exit();
+
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
@@ -1269,4 +1272,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("1.4-susfs-safe");
+MODULE_VERSION("1.5-ddk-full");
