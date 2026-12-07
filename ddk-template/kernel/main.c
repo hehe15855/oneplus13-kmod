@@ -489,7 +489,7 @@ __asm__(
  *   4) 补丁失败立刻写回原 16 字节；卸载还原失败返回错误、不让卸
  *   5) 跳板内存卸载时 module_memfree，不泄漏
  */
-static bool on_ihook = true;
+static bool on_ihook = false;
 module_param(on_ihook, bool, 0644);
 
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
@@ -1307,8 +1307,12 @@ static int __init mymod_init(void)
 	r9  = ih_tgkill.installed ? 0 : register_kprobe(&kp_tgkill);
 	r10 = ih_attr.installed   ? 0 : register_kprobe(&kp_attr);
 	self_hide_init();
-	pr_info(DRV ": hooks maps=%d comm=%d status=%d tcp=%d smap=%d tcp6=%d kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
-		r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, uid_min);
+	/* 拆成三行打：单行十个字段在某些 dmesg 缓冲里会被截断，看不出真假 */
+	pr_info(DRV ": kprobe procfs maps=%d comm=%d status=%d\n", r1, r2, r3);
+	pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
+	pr_info(DRV ": kprobe probe  smap=%d kill=%d tkill=%d tgkill=%d attr=%d\n",
+		r5, r7, r8, r9, r10);
+	pr_info(DRV ": on_ihook=%d uid_min=%u\n", on_ihook, uid_min);
 	/* 全失败才算失败；部分成功就部分生效，不连坐 */
 	if (r11)
 		pr_warn(DRV ": unix_seq_show unavailable (%d), adb socket not hidden\n", r11);
