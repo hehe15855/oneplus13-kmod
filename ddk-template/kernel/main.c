@@ -552,15 +552,27 @@ static unsigned long kp_lookup(const char *name)
 	return addr;
 }
 
-/* 只走 kprobe 取地址。
+/*
+ * 符号查找：两级。
  *
- * 原来还有一条读 /proc/kallsyms 的退路，但那条依赖 filp_open，
- * 而 filp_open 在 GKI 的 Module.symvers 里不存在 —— modpost 直接
- * 报 undefined，整个模块链接不出来。kprobe 内部走内核自己的
- * kallsyms 表，不需要 filp_open，所以只留这一条。
+ * 一级：kprobe 试探。走内核自己的 kallsyms 表，不碰 /proc/kallsyms，
+ *       所以 SUSFS 对那个文件的过滤（这台机器删了 33792 行）影响不到。
+ *       但它有个死穴——带 __kprobes 标记的函数在 kprobe 黑名单里，
+ *       register_kprobe 会被拒（aarch64_insn_patch_text 就是这种）。
+ *
+ * 二级：先想办法把 kallsyms_lookup_name 本身取到手，再用它查别的。
+ *       它不带 __kprobes 标记，所以 kprobe 能拿到；拿到之后它是个
+ *       普通函数指针，查什么都不会被黑名单限制。
+ *       这是 LinYu 那条路的入口——它靠内核导出该符号，我们靠 kprobe 取。
  */
+static unsigned long (*p_kallsyms_lookup)(const char *name);
+
 static unsigned long my_lookup_name(const char *name)
 {
+	if (!p_kallsyms_lookup)
+		p_kallsyms_lookup = (void *)kp_lookup("kallsyms_lookup_name");
+	if (p_kallsyms_lookup)
+		return p_kallsyms_lookup(name);
 	return kp_lookup(name);
 }
 
@@ -1231,6 +1243,10 @@ static int __init mymod_init(void)
 	r10 = register_kprobe(&kp_attr);
 
 	pr_info(DRV ": kprobe procfs maps=%d comm=%d status=%d smap=%d\n", r1, r2, r3, r5);
+	pr_info(DRV ": ksym kallsyms_lookup_name=%d patch_text=%d apply_to_page_range=%d\n",
+		!!p_kallsyms_lookup,
+		!!my_lookup_name("aarch64_insn_patch_text"),
+		!!my_lookup_name("apply_to_page_range"));
 	pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
 	pr_info(DRV ": kprobe probe  kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
 		r7, r8, r9, r10, uid_min);
@@ -1273,4 +1289,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("0.9");
+MODULE_VERSION("1.0");
