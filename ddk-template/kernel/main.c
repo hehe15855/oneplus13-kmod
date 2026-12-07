@@ -595,7 +595,7 @@ static int __maybe_unused my_resolve_symbols(void)
 		       !!p_set_memory_nx, !!p_patch_text);
 		return -ENOENT;
 	}
-	pr_info(DRV ": symbols resolved via /proc/kallsyms\n");
+	if (log_hits) pr_info(DRV ": symbols resolved via /proc/kallsyms\n");
 	return 0;
 }
 
@@ -675,21 +675,21 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	h->replace = replace;
 	h->target = ih_lookup(sym);
 	if (!h->target) {
-		pr_info(DRV ": ihook %s: symbol not found\n", sym);
+		if (log_hits) pr_info(DRV ": ihook %s: symbol not found\n", sym);
 		return -ENOENT;
 	}
 	if (!ih_patch_arr) {
-		pr_info(DRV ": ihook %s: patch_text unavailable\n", sym);
+		if (log_hits) pr_info(DRV ": ihook %s: patch_text unavailable\n", sym);
 		return -ENOSYS;
 	}
 	memcpy(h->backup, h->target, 16);
 	if (ih_already_hooked(h->backup)) {
-		pr_info(DRV ": ihook %s: already hooked by someone else, skip\n", sym);
+		if (log_hits) pr_info(DRV ": ihook %s: already hooked by someone else, skip\n", sym);
 		return -EBUSY;
 	}
 	for (i = 0; i < 4; i++) {
 		if (ih_is_pcrel(h->backup[i])) {
-			pr_info(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
+			if (log_hits) pr_info(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
 			return -EINVAL;
 		}
 	}
@@ -723,7 +723,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	*(u64 *)&patch[2] = (u64)replace;
 	ret = ih_write4(h->target, patch);
 	if (ret) {
-		pr_info(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
+		if (log_hits) pr_info(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
 		ih_write4(h->target, h->backup);
 		p_set_memory_nx((unsigned long)h->tramp, 1);
 		p_module_memfree(h->tramp);
@@ -732,7 +732,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 		return -EIO;
 	}
 	h->installed = true;
-	pr_info(DRV ": ihook %s installed at %px -> %px\n", sym, h->target, replace);
+	if (log_hits) pr_info(DRV ": ihook %s installed at %px -> %px\n", sym, h->target, replace);
 	return 0;
 }
 
@@ -805,7 +805,7 @@ static int __maybe_unused ihook_init(void)
 		return 0;
 	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
 	if (!ih_patch_arr) {
-		pr_info(DRV ": ihook: no patch_text, fall back to kprobe\n");
+		if (log_hits) pr_info(DRV ": ihook: no patch_text, fall back to kprobe\n");
 		return 0;
 	}
 	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
@@ -816,7 +816,7 @@ static int __maybe_unused ihook_init(void)
 		ok++;
 	if (!ih_install(&ih_attr,   &ih_attr_ptr,   "__arm64_sys_sched_getattr", (void *)ih_attr_thunk))
 		ok++;
-	pr_info(DRV ": ihook %d/4 installed\n", ok);
+	if (log_hits) pr_info(DRV ": ihook %d/4 installed\n", ok);
 	return ok;
 }
 
@@ -849,7 +849,7 @@ static int __maybe_unused ihook_exit(void)
 			continue;
 		}
 		h->installed = false;
-		pr_info(DRV ": ihook %s restored\n", h->sym);
+		if (log_hits) pr_info(DRV ": ihook %s restored\n", h->sym);
 		if (h->tramp) {
 			p_set_memory_nx((unsigned long)h->tramp, 1);
 			p_module_memfree(h->tramp);
@@ -930,7 +930,8 @@ static int self_hide_init(void)
 		a = register_kprobe(&kp_mods);
 	if (!sym_already_hooked(ih_lookup("s_show")))
 		b = register_kprobe(&kp_ksym);
-	pr_info(DRV ": self-hide modules=%d kallsyms=%d (name=%s)\n", a, b, my_self_name);
+	if (log_hits)
+		pr_info(DRV ": self-hide modules=%d kallsyms=%d (name=%s)\n", a, b, my_self_name);
 	return (a ? 0 : 1) + (b ? 0 : 1);
 }
 
@@ -1236,9 +1237,12 @@ static int __init mymod_init(void)
 	/* maps/smap 由 SUSFS 负责：它 inline hook 了 show_map_vma/show_smap，
 	 * 我们再往同一入口插 kprobe 会把它的跳转踩坏，整机重启。
 	 * 按「查漏补缺、不重复」的原则，这两项让给 SUSFS。 */
-	pr_info(DRV ": kprobe procfs comm=%d status=%d (maps/smap owned by SUSFS)\n", r2, r3);
-	pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
-	pr_info(DRV ": kprobe probe  kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
+	if (log_hits)
+		pr_info(DRV ": kprobe procfs comm=%d status=%d (maps/smap owned by SUSFS)\n", r2, r3);
+	if (log_hits)
+		pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
+	if (log_hits)
+		pr_info(DRV ": kprobe probe  kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
 		r7, r8, r9, r10, uid_min);
 	if (r11)
 		pr_warn(DRV ": unix_seq_show unavailable (%d), adb socket not hidden\n", r11);
@@ -1271,9 +1275,10 @@ static void __exit mymod_exit(void)
 	unregister_kprobe(&kp_tcp);
 	unregister_kprobe(&kp_stat);
 	unregister_kprobe(&kp_comm);
-	pr_info(DRV ": masks map=%lld comm=%lld status=%lld tcp=%lld\n",
-		(long long)atomic64_read(&n_map), (long long)atomic64_read(&n_comm),
-		(long long)atomic64_read(&n_stat), (long long)atomic64_read(&n_tcp));
+	if (log_hits)
+		pr_info(DRV ": masks map=%lld comm=%lld status=%lld tcp=%lld\n",
+			(long long)atomic64_read(&n_map), (long long)atomic64_read(&n_comm),
+			(long long)atomic64_read(&n_stat), (long long)atomic64_read(&n_tcp));
 }
 
 module_init(mymod_init);
