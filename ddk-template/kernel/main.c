@@ -596,8 +596,10 @@ static unsigned long proc_lookup(const char *name)
 			if (!sp2)
 				continue;
 			sp2++;
-			eol = sp2 + namelen;
-			if (*eol != 0 && *eol != '\t')
+			/* 先确认这一行的符号名长度正好等于 namelen，再比较。
+			 * 直接 sp2 + namelen 去取 *eol 会在缓冲区尾部越界读。 */
+			eol = sp2 + strlen(sp2);
+			if ((size_t)(eol - sp2) != namelen)
 				continue;
 			if (namelen && !strncmp(sp2, name, namelen)) {
 				if (!kstrtoul(line, 16, &addr))
@@ -1330,6 +1332,9 @@ MODULE_LICENSE("GPL");
 
 /* kernel_read 在 GKI 上被圈进命名空间，不 import 会报 Unknown symbol */
 MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);
+/* 设备上 kernel_read 报的命名空间是这个，和源码里的不一样；两个都写上，
+ * 多写一个不存在的 namespace 不报错，少写一个就 Unknown symbol。 */
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
