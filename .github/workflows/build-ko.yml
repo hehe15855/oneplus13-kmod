@@ -107,10 +107,21 @@ jobs:
       - name: Empty __versions (skip CRC check)
         run: |
           cd src
+          set -e
+          echo '--- tool check ---'
+          objcopy --version | head -1
+          echo '--- before ---'
+          readelf -SW mymod.ko | grep -w __versions || echo '(absent already)'
           # 去掉 __versions 段：内核 find_sec 找不到 -> num_versions=0 -> check_version 直接放行
-          objcopy --remove-section __versions mymod.ko 2>/dev/null || true
-          echo '--- section count ---'
-          readelf -SW mymod.ko | grep -c __versions || echo '0 (removed)'
+          # 注意：原地 objcopy 不可靠，必须输出到新文件再替换
+          objcopy --remove-section=__versions mymod.ko mymod.ko.strip
+          mv mymod.ko.strip mymod.ko
+          echo '--- after ---'
+          if readelf -SW mymod.ko | grep -qw __versions; then
+            echo 'ERROR: __versions still present after objcopy'
+            exit 1
+          fi
+          echo 'OK: __versions removed'
           echo '--- this_module size must be 0x600 ---'
           readelf -SW mymod.ko | grep gnu.linkonce.this_module | head -1
 
