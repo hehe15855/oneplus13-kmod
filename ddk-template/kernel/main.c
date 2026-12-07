@@ -407,99 +407,70 @@ static void attr_post(struct kprobe *p, struct pt_regs *regs, unsigned long flag
  * bl 进 C handler 会把它们全冲掉。所以必须先压栈，handler 返回后再恢复，
  * 然后才 br 到跳板去跑原指令 —— 否则原函数拿到的是垃圾参数。
  */
+
+/*
+ * 六个跳板形状相同，只有 handler 名不同，用宏生成。
+ * 每个 thunk 用自己的数字标签（1f 只认最近的 1:），避免互相串。
+ * 约定：handler 返回 0 -> 走原函数；非 0 -> 直接把该值返回给调用方。
+ */
+#define IH_THUNK(n, L)                                                        \
+	".text\n"                                                             \
+	".global ih_" #n "_thunk\n"                                           \
+	"ih_" #n "_thunk:\n"                                                  \
+	"  stp x0, x1, [sp, #-16]!\n"                                         \
+	"  stp x2, x3, [sp, #-16]!\n"                                         \
+	"  stp x4, x5, [sp, #-16]!\n"                                         \
+	"  stp x6, x7, [sp, #-16]!\n"                                         \
+	"  stp x29, x30, [sp, #-16]!\n"                                       \
+	"  mov x29, sp\n"                                                     \
+	"  bl  ih_" #n "_handler\n"                                           \
+	"  mov x9, x0\n"                                                      \
+	"  ldp x29, x30, [sp], #16\n"                                         \
+	"  ldp x6, x7, [sp], #16\n"                                           \
+	"  ldp x4, x5, [sp], #16\n"                                           \
+	"  ldp x2, x3, [sp], #16\n"                                           \
+	"  ldp x0, x1, [sp], #16\n"                                           \
+	"  cbnz x9, " #L "f\n"                                                \
+	"  adrp x16, ih_" #n "_ptr\n"                                         \
+	"  ldr  x16, [x16, #:lo12:ih_" #n "_ptr]\n"                           \
+	"  br   x16\n"                                                        \
+	#L ": mov x0, x9\n"                                                   \
+	"  ret\n"
+
+/* filldir 反着来：返回 0 走原函数，非 0 表示「这项目录不要」，回 0 即可 */
+#define IH_THUNK_SWALLOW(n, L)                                                \
+	".text\n"                                                             \
+	".global ih_" #n "_thunk\n"                                           \
+	"ih_" #n "_thunk:\n"                                                  \
+	"  stp x0, x1, [sp, #-16]!\n"                                         \
+	"  stp x2, x3, [sp, #-16]!\n"                                         \
+	"  stp x4, x5, [sp, #-16]!\n"                                         \
+	"  stp x6, x7, [sp, #-16]!\n"                                         \
+	"  stp x29, x30, [sp, #-16]!\n"                                       \
+	"  mov x29, sp\n"                                                     \
+	"  bl  ih_" #n "_handler\n"                                           \
+	"  mov x9, x0\n"                                                      \
+	"  ldp x29, x30, [sp], #16\n"                                         \
+	"  ldp x6, x7, [sp], #16\n"                                           \
+	"  ldp x4, x5, [sp], #16\n"                                           \
+	"  ldp x2, x3, [sp], #16\n"                                           \
+	"  ldp x0, x1, [sp], #16\n"                                           \
+	"  cbz x9, " #L "f\n"                                                 \
+	"  mov x0, #0\n"                                                      \
+	"  ret\n"                                                             \
+	#L ": adrp x16, ih_" #n "_ptr\n"                                      \
+	"  ldr  x16, [x16, #:lo12:ih_" #n "_ptr]\n"                           \
+	"  br   x16\n"
+
 extern void ih_kill_thunk(void);
 extern void ih_tkill_thunk(void);
 extern void ih_tgkill_thunk(void);
 extern void ih_attr_thunk(void);
 __asm__(
-	".text\n"
-	".global ih_kill_thunk\n"
-	"ih_kill_thunk:\n"
-	"  stp x0, x1, [sp, #-16]!\n"
-	"  stp x2, x3, [sp, #-16]!\n"
-	"  stp x4, x5, [sp, #-16]!\n"
-	"  stp x6, x7, [sp, #-16]!\n"
-	"  stp x29, x30, [sp, #-16]!\n"
-	"  mov x29, sp\n"
-	"  bl  ih_kill_handler\n"
-	"  mov x9, x0\n"
-	"  ldp x29, x30, [sp], #16\n"
-	"  ldp x6, x7, [sp], #16\n"
-	"  ldp x4, x5, [sp], #16\n"
-	"  ldp x2, x3, [sp], #16\n"
-	"  ldp x0, x1, [sp], #16\n"
-	"  cbnz x9, 1f\n"
-	"  adrp x16, ih_kill_ptr\n"
-	"  ldr  x16, [x16, #:lo12:ih_kill_ptr]\n"
-	"  br   x16\n"
-	"1: mov x0, x9\n"
-	"  ret\n"
-	".text\n"
-	".global ih_tkill_thunk\n"
-	"ih_tkill_thunk:\n"
-	"  stp x0, x1, [sp, #-16]!\n"
-	"  stp x2, x3, [sp, #-16]!\n"
-	"  stp x4, x5, [sp, #-16]!\n"
-	"  stp x6, x7, [sp, #-16]!\n"
-	"  stp x29, x30, [sp, #-16]!\n"
-	"  mov x29, sp\n"
-	"  bl  ih_tkill_handler\n"
-	"  mov x9, x0\n"
-	"  ldp x29, x30, [sp], #16\n"
-	"  ldp x6, x7, [sp], #16\n"
-	"  ldp x4, x5, [sp], #16\n"
-	"  ldp x2, x3, [sp], #16\n"
-	"  ldp x0, x1, [sp], #16\n"
-	"  cbnz x9, 1f\n"
-	"  adrp x16, ih_tkill_ptr\n"
-	"  ldr  x16, [x16, #:lo12:ih_tkill_ptr]\n"
-	"  br   x16\n"
-	"1: mov x0, x9\n"
-	"  ret\n"
-	".text\n"
-	".global ih_tgkill_thunk\n"
-	"ih_tgkill_thunk:\n"
-	"  stp x0, x1, [sp, #-16]!\n"
-	"  stp x2, x3, [sp, #-16]!\n"
-	"  stp x4, x5, [sp, #-16]!\n"
-	"  stp x6, x7, [sp, #-16]!\n"
-	"  stp x29, x30, [sp, #-16]!\n"
-	"  mov x29, sp\n"
-	"  bl  ih_tgkill_handler\n"
-	"  mov x9, x0\n"
-	"  ldp x29, x30, [sp], #16\n"
-	"  ldp x6, x7, [sp], #16\n"
-	"  ldp x4, x5, [sp], #16\n"
-	"  ldp x2, x3, [sp], #16\n"
-	"  ldp x0, x1, [sp], #16\n"
-	"  cbnz x9, 1f\n"
-	"  adrp x16, ih_tgkill_ptr\n"
-	"  ldr  x16, [x16, #:lo12:ih_tgkill_ptr]\n"
-	"  br   x16\n"
-	"1: mov x0, x9\n"
-	"  ret\n"
-	".text\n"
-	".global ih_attr_thunk\n"
-	"ih_attr_thunk:\n"
-	"  stp x0, x1, [sp, #-16]!\n"
-	"  stp x2, x3, [sp, #-16]!\n"
-	"  stp x4, x5, [sp, #-16]!\n"
-	"  stp x6, x7, [sp, #-16]!\n"
-	"  stp x29, x30, [sp, #-16]!\n"
-	"  mov x29, sp\n"
-	"  bl  ih_attr_handler\n"
-	"  mov x9, x0\n"
-	"  ldp x29, x30, [sp], #16\n"
-	"  ldp x6, x7, [sp], #16\n"
-	"  ldp x4, x5, [sp], #16\n"
-	"  ldp x2, x3, [sp], #16\n"
-	"  ldp x0, x1, [sp], #16\n"
-	"  cbnz x9, 1f\n"
-	"  adrp x16, ih_attr_ptr\n"
-	"  ldr  x16, [x16, #:lo12:ih_attr_ptr]\n"
-	"  br   x16\n"
-	"1: mov x0, x9\n"
-	"  ret\n"
+	IH_THUNK(kill, 1)
+	IH_THUNK(tkill, 2)
+	IH_THUNK(tgkill, 3)
+	IH_THUNK(attr, 4)
 );
 
 /* ---------- 7. inline hook：文本补丁 ---------- */
@@ -789,11 +760,13 @@ static int ihook_init(void)
  */
 static int ihook_exit(void)
 {
-	struct ihook *hs[4];
+	struct ihook *hs[6];
 	int bad = 0, i;
 
-	hs[0] = &ih_attr; hs[1] = &ih_tgkill; hs[2] = &ih_tkill; hs[3] = &ih_kill;
-	for (i = 0; i < 4; i++) {
+	/* 六个都要还原：漏一个，模块卸载后那条补丁就跳进已释放的内存 */
+	hs[0] = &ih_attr;   hs[1] = &ih_tgkill; hs[2] = &ih_tkill;
+	hs[3] = &ih_kill;   hs[4] = &ih_prctl_h; hs[5] = &ih_fill_h;
+	for (i = 0; i < 6; i++) {
 		struct ihook *h = hs[i];
 		u32 safe[4];
 
@@ -1141,49 +1114,8 @@ void *ih_filldir_ptr __attribute__((used));
 extern void ih_prctl_thunk(void);
 extern void ih_filldir_thunk(void);
 __asm__(
-	".text\n"
-	".global ih_prctl_thunk\n"
-	"ih_prctl_thunk:\n"
-	"  stp x0, x1, [sp, #-16]!\n"
-	"  stp x2, x3, [sp, #-16]!\n"
-	"  stp x4, x5, [sp, #-16]!\n"
-	"  stp x6, x7, [sp, #-16]!\n"
-	"  stp x29, x30, [sp, #-16]!\n"
-	"  mov x29, sp\n"
-	"  bl  ih_prctl_handler\n"
-	"  mov x9, x0\n"
-	"  ldp x29, x30, [sp], #16\n"
-	"  ldp x6, x7, [sp], #16\n"
-	"  ldp x4, x5, [sp], #16\n"
-	"  ldp x2, x3, [sp], #16\n"
-	"  ldp x0, x1, [sp], #16\n"
-	"  cbnz x9, 1f\n"
-	"  adrp x16, ih_prctl_ptr\n"
-	"  ldr  x16, [x16, #:lo12:ih_prctl_ptr]\n"
-	"  br   x16\n"
-	"1: mov x0, x9\n"
-	"  ret\n"
-	".global ih_filldir_thunk\n"
-	"ih_filldir_thunk:\n"
-	"  stp x0, x1, [sp, #-16]!\n"
-	"  stp x2, x3, [sp, #-16]!\n"
-	"  stp x4, x5, [sp, #-16]!\n"
-	"  stp x6, x7, [sp, #-16]!\n"
-	"  stp x29, x30, [sp, #-16]!\n"
-	"  mov x29, sp\n"
-	"  bl  ih_filldir_handler\n"
-	"  mov x9, x0\n"
-	"  ldp x29, x30, [sp], #16\n"
-	"  ldp x6, x7, [sp], #16\n"
-	"  ldp x4, x5, [sp], #16\n"
-	"  ldp x2, x3, [sp], #16\n"
-	"  ldp x0, x1, [sp], #16\n"
-	"  cbz x9, 2f\n"
-	"  mov x0, #0\n"
-	"  ret\n"
-	"2: adrp x16, ih_filldir_ptr\n"
-	"  ldr  x16, [x16, #:lo12:ih_filldir_ptr]\n"
-	"  br   x16\n"
+	IH_THUNK(prctl, 5)
+	IH_THUNK_SWALLOW(filldir, 6)
 );
 
 /* ---------- 注册 ---------- */
