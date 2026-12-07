@@ -1197,17 +1197,17 @@ static struct kprobe kp_tcp  = { .symbol_name = "tcp4_seq_show", .pre_handler = 
 /* 同一个 handler 复用到 smaps 与 tcp6：参数位置一致 */
 static struct kprobe kp_smap = { .symbol_name = "show_smap", .pre_handler = maps_pre, .post_handler = maps_post };
 static struct kprobe kp_tcp6 = { .symbol_name = "tcp6_seq_show", .pre_handler = tcp_pre, .post_handler = tcp_post };
-static struct kprobe __maybe_unused kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
-static struct kprobe __maybe_unused kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
-static struct kprobe __maybe_unused kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
-static struct kprobe __maybe_unused kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
+static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
+static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
+static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
+static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 static struct kobject *mymod_parent_backup;
 
 static int __init mymod_init(void)
 {
-	int r1, r2, r3, r4, r5, r6, r11;
+	int r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11;
 
 	/*
 	 * A 版：只留 7 个 kprobe，每个符号在 kallsyms 里都唯一。
@@ -1224,9 +1224,16 @@ static int __init mymod_init(void)
 	r5  = register_kprobe(&kp_smap);
 	r6  = register_kprobe(&kp_tcp6);
 	r11 = register_kprobe(&kp_unix);
+	/* 反探活：kill/tkill/tgkill 只拦 sig==0（探活信号），sched_getattr 只伪造自己 */
+	r7  = register_kprobe(&kp_kill);
+	r8  = register_kprobe(&kp_tkill);
+	r9  = register_kprobe(&kp_tgkill);
+	r10 = register_kprobe(&kp_attr);
 
-	pr_info(DRV ": kprobe maps=%d comm=%d status=%d smap=%d tcp=%d tcp6=%d unix=%d (uid>=%u)\n",
-		r1, r2, r3, r5, r4, r6, r11, uid_min);
+	pr_info(DRV ": kprobe procfs maps=%d comm=%d status=%d smap=%d\n", r1, r2, r3, r5);
+	pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
+	pr_info(DRV ": kprobe probe  kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
+		r7, r8, r9, r10, uid_min);
 	if (r11)
 		pr_warn(DRV ": unix_seq_show unavailable (%d), adb socket not hidden\n", r11);
 	if (r1 && r2 && r3 && r4 && r5 && r6)
@@ -1244,6 +1251,10 @@ static void __exit mymod_exit(void)
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 	unregister_kprobe(&kp_unix);
+	unregister_kprobe(&kp_attr);
+	unregister_kprobe(&kp_tgkill);
+	unregister_kprobe(&kp_tkill);
+	unregister_kprobe(&kp_kill);
 	unregister_kprobe(&kp_tcp6);
 	unregister_kprobe(&kp_smap);
 	unregister_kprobe(&kp_tcp);
@@ -1262,4 +1273,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("0.8");
+MODULE_VERSION("0.9");
