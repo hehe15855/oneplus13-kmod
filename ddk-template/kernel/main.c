@@ -538,7 +538,7 @@ long ih_attr_handler(const struct pt_regs *regs);
  * 比读文件可靠得多。aarch64_insn_patch_text 带 __kprobes 标记，
  * 在黑名单里挂不上，那个仍然只能读文件。
  */
-static unsigned long kp_lookup(const char *name)
+static unsigned long __maybe_unused kp_lookup(const char *name)
 {
 	struct kprobe kp;
 	unsigned long addr = 0;
@@ -553,27 +553,68 @@ static unsigned long kp_lookup(const char *name)
 }
 
 /*
- * 符号查找：两级。
+ * 符号查找：读 /proc/kallsyms。
  *
- * 一级：kprobe 试探。走内核自己的 kallsyms 表，不碰 /proc/kallsyms，
- *       所以 SUSFS 对那个文件的过滤（这台机器删了 33792 行）影响不到。
- *       但它有个死穴——带 __kprobes 标记的函数在 kprobe 黑名单里，
- *       register_kprobe 会被拒（aarch64_insn_patch_text 就是这种）。
- *
- * 二级：先想办法把 kallsyms_lookup_name 本身取到手，再用它查别的。
- *       它不带 __kprobes 标记，所以 kprobe 能拿到；拿到之后它是个
- *       普通函数指针，查什么都不会被黑名单限制。
- *       这是 LinYu 那条路的入口——它靠内核导出该符号，我们靠 kprobe 取。
+ * 三条硬约束逼出来的唯一解：
+ *   1) kallsyms_lookup_name / aarch64_insn_patch_text 都不在 __ksymtab，链接不了；
+ *   2) 用 kprobe 去挂 kallsyms_lookup_name 会自陷 —— register_kprobe 内部
+ *      就调它，等于在依赖函数上插断点，v1.0 实测直接 panic；
+ *   3) filp_open 不在 Module.symvers 里，但 filp_open_block 是 EXPORT_SYMBOL_GPL，
+ *      功能一样，能链接。
+ * 所以：filp_open_block + kernel_read 读那张表，自己解析。这一步只在 init
+ * 里发生一次，之后不留任何 /proc 可见项。
  */
-static unsigned long (*p_kallsyms_lookup)(const char *name);
+static unsigned long proc_lookup(const char *name)
+{
+	struct file *f;
+	loff_t pos = 0;
+	char *buf;
+	unsigned long addr = 0;
+	size_t namelen = strlen(name);
+	ssize_t n;
+	char *line, *next;
+
+	buf = kmalloc(8192, GFP_KERNEL);
+	if (!buf)
+		return 0;
+	f = filp_open_block("/proc/kallsyms", O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		kfree(buf);
+		return 0;
+	}
+	while ((n = kernel_read(f, buf, 8191, &pos)) > 0) {
+		buf[n] = 0;
+		for (line = buf; line && *line; line = next) {
+			char *sp1, *sp2, *eol;
+			next = strchr(line, '\n');
+			if (next)
+				*next++ = 0;
+			sp1 = strchr(line, ' ');
+			if (!sp1)
+				continue;
+			sp2 = strchr(sp1 + 1, ' ');
+			if (!sp2)
+				continue;
+			sp2++;
+			eol = sp2 + namelen;
+			if (*eol != 0 && *eol != '\t')
+				continue;
+			if (namelen && !strncmp(sp2, name, namelen)) {
+				if (!kstrtoul(line, 16, &addr))
+					goto out;
+				addr = 0;
+			}
+		}
+	}
+out:
+	filp_close(f, NULL);
+	kfree(buf);
+	return addr;
+}
 
 static unsigned long my_lookup_name(const char *name)
 {
-	if (!p_kallsyms_lookup)
-		p_kallsyms_lookup = (void *)kp_lookup("kallsyms_lookup_name");
-	if (p_kallsyms_lookup)
-		return p_kallsyms_lookup(name);
-	return kp_lookup(name);
+	return proc_lookup(name);
 }
 
 /* 五个不导出的内核函数，全部走指针 */
@@ -1243,10 +1284,10 @@ static int __init mymod_init(void)
 	r10 = register_kprobe(&kp_attr);
 
 	pr_info(DRV ": kprobe procfs maps=%d comm=%d status=%d smap=%d\n", r1, r2, r3, r5);
-	pr_info(DRV ": ksym kallsyms_lookup_name=%d patch_text=%d apply_to_page_range=%d\n",
-		!!p_kallsyms_lookup,
+	pr_info(DRV ": ksym patch_text=%d apply_to_page_range=%d vmalloc=%d\n",
 		!!my_lookup_name("aarch64_insn_patch_text"),
-		!!my_lookup_name("apply_to_page_range"));
+		!!my_lookup_name("apply_to_page_range"),
+		!!my_lookup_name("vmalloc"));
 	pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
 	pr_info(DRV ": kprobe probe  kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
 		r7, r8, r9, r10, uid_min);
@@ -1287,6 +1328,9 @@ module_exit(mymod_exit);
 
 MODULE_LICENSE("GPL");
 
+/* kernel_read 在 GKI 上被圈进命名空间，不 import 会报 Unknown symbol */
+MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);
+
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("1.0");
+MODULE_VERSION("1.1");
