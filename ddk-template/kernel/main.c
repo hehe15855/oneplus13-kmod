@@ -1480,16 +1480,15 @@ static int __init mymod_init(void)
 		pr_info(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
 
-	/* 把 /sys/module/mymod 从 sysfs 摘掉。
+	/* 摘掉 /sys/module/mymod。
 	 *
-	 * 这一层 SUSFS 不管 —— 实测它自己的 susfs_guard_lkm 在 /sys/module 里
-	 * 就是露着的，它的 hide_modules 只处理 /proc/modules 和 /proc/kallsyms。
-	 * fgetpriority 和 kernelsu 都是靠 kobject_del 自己摘的，这里跟它们一样。
+	 * SUSFS 不管这一层 —— 实测它自己的 susfs_guard_lkm 在 /sys/module 里
+	 * 就是露着的，hide_modules 只处理 /proc/modules 和 /proc/kallsyms。
+	 * fgetpriority / kernelsu 都是靠 kobject_del 自己摘的。
 	 *
-	 * 代价：exit 里必须 kobject_add 回去，否则内核的 mod_sysfs_teardown
-	 * 会对一个已经删掉的 kobject 再操作一次。加回去那一下 sysfs 会发现
-	 * parameters/sections 组状态不一致，报一条 WARNING —— 那条只在卸载时
-	 * 出现，panic_on_warn=0 下不影响运行，fgetpriority 一直如此。
+	 * exit 里必须 add 回去：内核的 mod_sysfs_teardown 还要操作这个 kobject。
+	 * add 那一下 sysfs 会发现组状态不一致报一条 WARNING，只在卸载时出现，
+	 * panic_on_warn=0 不影响运行，fgetpriority 一直如此。
 	 */
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
@@ -1500,7 +1499,6 @@ static int __init mymod_init(void)
 static void __exit mymod_exit(void)
 {
 
-	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	/* 按备份的父节点加回去，让内核的 teardown 能正常走完 */
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
