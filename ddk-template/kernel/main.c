@@ -1195,6 +1195,22 @@ module_param(on_hide_proc, bool, 0644);
 static struct inode *proc_inode_bak;
 static const struct file_operations *proc_fops_bak;
 static struct file_operations *proc_fops_own;
+
+/* kern_path / path_put 不走符号引用。
+ *
+ * 原因：这两个符号虽然导出了（__ksymtab 里在），但 SUSFS 自己也 hook 了
+ * kern_path 做路径隐藏，它的代码被 inline hook 改过，CRC 对不上，
+ * 模块加载时 simplify_symbols 直接返回 -EINVAL：
+ *     mymod: Unknown symbol kern_path (err -22)
+ *
+ * 改用 kp_lookup 拿地址再间接调用 —— kprobe 只认 kallsyms 里的函数地址，
+ * 不经过 __versions / CRC 那条链，绕开了整个符号解析。
+ */
+typedef int (*kern_path_fn)(const char *name, unsigned int flags, struct path *path);
+typedef void (*path_put_fn)(const struct path *path);
+
+static kern_path_fn p_kern_path;
+static path_put_fn  p_path_put;
 static struct dir_context *proc_ctx_bak;
 
 /* 这两个实现挂在文件后半段（pid 表在 1318、词表匹配在 1437），
@@ -1248,7 +1264,15 @@ static int hidepro_init(void)
 	if (!on_hide_proc)
 		return 0;
 
-	r = kern_path("/proc", 0, &p);
+	p_kern_path = (kern_path_fn)kp_lookup("kern_path");
+	p_path_put  = (path_put_fn)kp_lookup("path_put");
+	if (!p_kern_path || !p_path_put) {
+		on_hide_proc = false;
+		if (log_hits) pr_info(DRV ": kern_path/path_put unavailable, hide_proc=0\n");
+		return -ENOSYS;
+	}
+
+	r = p_kern_path("/proc", 0, &p);
 	if (r) {
 		on_hide_proc = false;
 		if (log_hits) pr_info(DRV ": kern_path(/proc) failed %d, hide_proc=0\n", r);
@@ -1259,7 +1283,7 @@ static int hidepro_init(void)
 	proc_fops_bak = proc_inode_bak->i_fop;
 	if (!proc_fops_bak || !proc_fops_bak->iterate_shared) {
 		on_hide_proc = false;
-		path_put(&p);
+		p_path_put(&p);
 		if (log_hits) pr_info(DRV ": /proc has no iterate_shared, hide_proc=0\n");
 		return -EINVAL;
 	}
@@ -1267,14 +1291,14 @@ static int hidepro_init(void)
 	proc_fops_own = kzalloc(sizeof(*proc_fops_own), GFP_KERNEL);
 	if (!proc_fops_own) {
 		on_hide_proc = false;
-		path_put(&p);
+		p_path_put(&p);
 		return -ENOMEM;
 	}
 	*proc_fops_own = *proc_fops_bak;
 	proc_fops_own->iterate_shared = my_iterate_shared;
 	proc_inode_bak->i_fop = proc_fops_own;
 
-	path_put(&p);
+	p_path_put(&p);
 	if (log_hits) pr_info(DRV ": /proc iterate_shared replaced (fops_bak=%px)\n", proc_fops_bak);
 	return 0;
 }
@@ -1683,4 +1707,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.2");
+MODULE_VERSION("4.3");
