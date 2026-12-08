@@ -190,28 +190,6 @@ static bool has_sus(const char *s, size_t len)
  * 形成读→清→再读的死循环，检测软件一读 /proc/modules 就把 CPU 打满。
  * 等长替换只写 buf 本来就有的字节，不改变 count，也不越界。
  */
-static int scrub_name(char *buf, size_t len, const char *name, const char *fill)
-{
-	size_t nl, fl, i, hit = 0;
-
-	if (!buf || !name || !fill)
-		return 0;
-	nl = strlen(name);
-	fl = strlen(fill);
-	if (!nl || nl > len)
-		return 0;
-	for (i = 0; i + nl <= len; i++) {
-		if (memcmp(buf + i, name, nl))
-			continue;
-		if (fl)
-			memcpy(buf + i, fill, min(nl, fl));
-		if (nl > fl)
-			memset(buf + i + fl, 'x', nl - fl);
-		i += nl - 1;
-		hit++;
-	}
-	return (int)hit;
-}
 
 static bool has_token(const char *s, size_t len, const char *t, size_t tl)
 {
@@ -393,7 +371,6 @@ module_param(on_kill, bool, 0644);
 static bool on_attr = true;
 module_param(on_attr, bool, 0644);
 
-static atomic64_t n_self;
 static atomic64_t n_kill, n_attr;
 
 enum { HIT_NONE = 0, HIT_KILL, HIT_TKILL, HIT_TGKILL, HIT_ATTR };
@@ -421,7 +398,12 @@ static bool vpid_is_ours(pid_t nr)
 
 	if (nr <= 0)
 		return false;
-	p = find_vpid(nr);
+	/* find_get_pid 会持引用，pid 在 put_pid 之前不会被释放。
+	 * 之前用 find_vpid，返回的指针没有引用保护，从它返回到这里之间
+	 * 目标 pid 可能正在被释放，pid_task 就会访问已释放内存 —— 检测软件
+	 * 大量探测已退出 / 不存在的 pid 时一踩一个准，panic_on_oops=1 直接重启。
+	 */
+	p = find_get_pid(nr);
 	if (!p)
 		return false;
 	rcu_read_lock();
@@ -431,6 +413,7 @@ static bool vpid_is_ours(pid_t nr)
 		hit = has_sus(comm, strlen(comm));
 	}
 	rcu_read_unlock();
+	put_pid(p);
 	return hit;
 }
 
@@ -995,21 +978,8 @@ static int __maybe_unused ihook_exit(void)
  * 但我们也不硬来 —— 先看入口是不是已经被别人 hook 过（它可能已经挂了），
  * 是就跳过，不叠加、不破坏。
  */
-static bool on_hide_self = true;
 
-static char my_self_name[MODULE_NAME_LEN];
 
-static bool mem_has(const char *hay, size_t n, const char *needle)
-{
-	size_t k = strlen(needle), i;
-
-	if (!k || n < k)
-		return false;
-	for (i = 0; i + k <= n; i++)
-		if (!memcmp(hay + i, needle, k))
-			return true;
-	return false;
-}
 
 /* 入口已经是 ldr x16,#8 ; br x16 —— 别人挂过了 */
 static bool sym_already_hooked(void *addr)
@@ -1023,70 +993,14 @@ static bool sym_already_hooked(void *addr)
 	return (a & 0xFF00001Fu) == 0x58000010u && (b & 0xFFFFFC1Fu) == 0xD61F0000u;
 }
 
-static DEFINE_PER_CPU(size_t, self_start);
 
-static void self_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	struct seq_file *m;
-
-	if (!on_hide_self || !regs || !my_self_name[0])
-		return;
-	m = (struct seq_file *)regs->regs[0];
-	if (!m || !m->buf || !m->count)
-		return;
-	/* 只处理本次 show 新增的那一行，不动 count（见 scrub_name 注释） */
-	{
-		size_t start = this_cpu_read(self_start);
-		size_t n;
-
-		if (start >= m->count || start >= m->size)
-			return;
-		n = m->count - start;
-		if (n > m->size - start)
-			return;
-		if (scrub_name(m->buf + start, n, my_self_name, "kworker0") > 0)
-			atomic64_inc(&n_self);
-	}
-}
 
 /* 独立起点：m_show / s_show 只处理本次 show 新增的这一行，
  * 不去扫整块缓冲区（/proc/kallsyms 有几万行，全扫是 O(n^2)）。 */
 
-static int self_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
 
-	this_cpu_write(self_start, (on_hide_self && m) ? m->count : 0);
-	return 0;
-}
 
-static struct kprobe kp_mods = { .symbol_name = "m_show", .pre_handler = self_pre, .post_handler = self_post };
-static struct kprobe kp_ksym = { .symbol_name = "s_show", .pre_handler = self_pre, .post_handler = self_post };
 
-static int self_hide_init(void)
-{
-	int a = 0, b = 0;
-
-	if (!on_hide_self)
-		return 0;
-	strscpy(my_self_name, THIS_MODULE->name, sizeof(my_self_name));
-
-	if (!sym_already_hooked(ih_lookup("m_show")))
-		a = register_kprobe(&kp_mods);
-	if (!sym_already_hooked(ih_lookup("s_show")))
-		b = register_kprobe(&kp_ksym);
-	if (log_hits)
-		pr_info(DRV ": self-hide modules=%d kallsyms=%d (name=%s)\n", a, b, my_self_name);
-	return (a ? 0 : 1) + (b ? 0 : 1);
-}
-
-static void self_hide_exit(void)
-{
-	if (kp_mods.addr)
-		unregister_kprobe(&kp_mods);
-	if (kp_ksym.addr)
-		unregister_kprobe(&kp_ksym);
-}
 
 
 /* ---------- 9. /proc/net/unix：吞掉 adbd 的 socket ---------- */
@@ -1145,7 +1059,7 @@ module_param(on_hide_proc, bool, 0644);
 struct mymod_status {
 	u32 ver;
 	u32 flags;
-	u64 n_map, n_comm, n_stat, n_tcp, n_kill, n_attr, n_self, n_adb, n_hidepro;
+	u64 n_map, n_comm, n_stat, n_tcp, n_kill, n_attr, n_adb, n_hidepro;
 	u32 ihook_cnt;
 	u32 hide_pids;
 };
@@ -1183,7 +1097,7 @@ static long m_status(unsigned long uarg)
 	st.flags = (on_maps ? 1u : 0u) | (on_comm ? 2u : 0u) |
 		   (on_status ? 4u : 0u) | (on_tcp ? 8u : 0u) |
 		   (on_kill ? 16u : 0u) | (on_attr ? 32u : 0u) |
-		   (on_hide_self ? 64u : 0u) | (on_adb ? 128u : 0u) |
+		   (on_adb ? 128u : 0u) |
 		   (on_hide_proc ? 256u : 0u) |
 		   ((ih_patch_arr && on_ihook) ? 512u : 0u);
 	st.n_map = atomic64_read(&n_map);
@@ -1192,7 +1106,6 @@ static long m_status(unsigned long uarg)
 	st.n_tcp = atomic64_read(&n_tcp);
 	st.n_kill = atomic64_read(&n_kill);
 	st.n_attr = atomic64_read(&n_attr);
-	st.n_self = atomic64_read(&n_self);
 	st.n_adb = atomic64_read(&n_adb);
 	st.n_hidepro = atomic64_read(&n_hidepro);
 	st.ihook_cnt = (ih_kill.installed ? 1u : 0u) + (ih_tkill.installed ? 1u : 0u) +
@@ -1221,7 +1134,6 @@ static long m_switch(unsigned long arg)
 	case 3: on_tcp = v; break;
 	case 4: on_kill = v; break;
 	case 5: on_attr = v; break;
-	case 6: on_hide_self = v; break;
 	case 7: on_adb = v; break;
 	case 8: on_hide_proc = v; break;
 	default: return -EINVAL;
@@ -1434,15 +1346,12 @@ static int __init mymod_init(void)
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 
-	/* 自身隐藏：/proc/modules(m_show) 与 /proc/kallsyms(s_show) */
-	self_hide_init();
 
 	return 0;
 }
 
 static void __exit mymod_exit(void)
 {
-	self_hide_exit();
 
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
@@ -1463,4 +1372,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("2.5-ddk-linyu");
+MODULE_VERSION("2.6-ddk-susfs");
