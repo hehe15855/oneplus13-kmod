@@ -1944,12 +1944,11 @@ static int __init mymod_init(void)
 
 	/* 一行状态，落 dmesg 由 load.sh 抓进模块目录的 status.log。
 	 * 不新增任何 /proc 或 /sys 节点。 */
-	pr_info("mymod status: ihook=%d/4 kp_kill=%d/%d kp_tkill=%d/%d kp_tgkill=%d/%d kp_attr=%d/%d on_kill=%d on_attr=%d protect=%s\n",
+	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
+	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
+	pr_info("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
 		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
-		kp_kill.registered, kp_kill_err,
-		kp_tkill.registered, kp_tkill_err,
-		kp_tgkill.registered, kp_tgkill_err,
-		kp_attr.registered, kp_attr_err,
+		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err,
 		(int)on_kill, (int)on_attr,
 		protect_comm ? protect_comm : "-");
 
