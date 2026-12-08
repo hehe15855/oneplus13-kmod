@@ -170,7 +170,26 @@ static int __maybe_unused maps_pre(struct kprobe *p, struct pt_regs *regs)
 	s->vma = NULL;
 	s->file = NULL;
 	s->swapped = false;
-	if (!on_maps || !vma || !vma_is_sus(vma) || !uid_is_app())
+	if (!on_maps || !vma || !uid_is_app())
+		return 0;
+
+	/* 只处理「进程读自己的 maps」。
+	 *
+	 * 为什么加这一条：frida 在 attach 时会去读目标进程的
+	 * /proc/<pid>/maps，那条路径上 current->mm 是 frida 的、vma 是目标的。
+	 * 我们按文件名字把它正在处理的注入段摘掉，frida 的索引就乱了，
+	 * 连带着把它管理的进程状态也弄坏 —— 实测开着 frida 时其他 App 会
+	 * SEGV（sp=0 lr=0，栈被跳飞）。
+	 *
+	 * 我们真正要挡的只有一件事：App 读**自己的** maps 时看不到注入库。
+	 * 跨进程读（要么检测软件有 ptrace 权限，要么 frida 自己在干活）
+	 * 本来就不该由我们替它藏，放行。
+	 *
+	 * current->mm 在 kernel thread 里是 NULL，那种情况也放行。 */
+	if (!current->mm || vma->vm_mm != current->mm)
+		return 0;
+
+	if (!vma_is_sus(vma))
 		return 0;
 	s->vma = vma;
 	s->file = vma->vm_file;
@@ -1846,7 +1865,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.2");
+MODULE_VERSION("5.3");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
