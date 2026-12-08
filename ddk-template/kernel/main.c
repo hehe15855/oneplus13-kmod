@@ -222,8 +222,7 @@ static int status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	/* 把冒号后面第一个非零数字到换行前全部改 0 */
 	for (i = klen; i < len; i++) {
 		char c = m->buf[start + i];
-		if (c == '
-')
+		if (c == '\n')
 			break;
 		if (c >= '0' && c <= '9')
 			m->buf[start + i] = '0';
@@ -265,8 +264,7 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	/* 往后找行尾，把这一整行切掉 */
 	e = start;
-	while (e < m->count && m->buf[e] != '
-')
+	while (e < m->count && m->buf[e] != '\n')
 		e++;
 	if (e < m->count)
 		e++;			/* 连换行一起切 */
