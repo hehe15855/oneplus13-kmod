@@ -37,6 +37,8 @@
 #include <asm/tlbflush.h>
 #include <linux/moduleloader.h>
 #include <linux/kallsyms.h>
+#include <linux/namei.h>
+#include <linux/path.h>
 
 #define DRV "mymod"
 
@@ -61,7 +63,7 @@ static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 
 static const char *const sus_tokens[] = {
 	"frida", "gum-js", "gum_j", "gumjs", "xposed", "lspd", "riru", "magisk", "zygisk",
-	"fs17", "linject",
+	"linject",
 };
 
 struct saved_ctx {
@@ -1018,6 +1020,12 @@ long ih_attr_handler(const struct pt_regs *regs)
 static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr;
 static struct ihook ih_prctl_h, ih_fill_h;
 
+/* filldir 的槽位与 thunk 定义在文件末尾的 asm 块旁边，但 ihook_init 要先用到，
+ * 这里补前置声明。少了这两行就是隐式声明：编译报 implicit declaration，
+ * 运行时把 void 函数指针当 void* 传也未必对。 */
+extern void *ih_filldir_ptr;
+extern void ih_filldir_thunk(void);
+
 static int ihook_init(void)
 {
 	int ok = 0;
@@ -1038,8 +1046,12 @@ static int ihook_init(void)
 	if (!ih_install(&ih_attr,   &ih_attr_ptr,   "__arm64_sys_sched_getattr", (void *)ih_attr_thunk))
 		ok++;
 
+	/* filldir64 · /proc 目录项过滤。
+	 *
+	 * 地址必须落在内核代码段：kallsyms 里除了 VFS 那个 filldir64，
+	 * 还有 tango32 模块里的同名符号。挂错了直接弄坏目录遍历。
+	 */
 	if (log_hits) pr_info(DRV ": ihook %d/4 installed\n", ok);
-
 	return ok;
 }
 
@@ -1162,6 +1174,112 @@ static struct kprobe kp_unix = { .symbol_name = "unix_seq_show",
 
 static bool on_hide_proc = true;
 module_param(on_hide_proc, bool, 0644);
+
+/* ---------- 10b. /proc 目录项过滤（学 kprochide：换 iterate_shared 指针） ---------- */
+/*
+ * 为什么不 hook filldir64：
+ *   filldir64 是全局回调，所有 seq_file 都走；挂它等于改内核代码段 ——
+ *   有 BTI 风险、有同名符号风险（kallsyms 里 tango32 还有一个）、
+ *   改错了整台机器的目录都读不了。
+ *
+ * 这里改用 kprochide 的做法，纯数据操作，一行机器码不碰：
+ *   1. kern_path("/proc") 拿 dentry->d_inode
+ *   2. 备份 inode->i_fop
+ *   3. 复制一份 fops，只把 iterate_shared 换成自己的
+ *   4. 换回 inode
+ *
+ * 效果范围：ls /proc、readdir("/proc") 里看不到被藏的项。
+ * 不覆盖：直接 open("/proc/<pid>")、暴力遍历 pid —— 那要另做一层，
+ *         readdir 过滤只管列表。
+ */
+static struct inode *proc_inode_bak;
+static const struct file_operations *proc_fops_bak;
+static struct file_operations proc_fops_own;
+static struct dir_context *proc_ctx_bak;
+
+/* 这两个实现挂在文件后半段（pid 表在 1318、词表匹配在 1437），
+ * my_filldir 在前，必须先声明 —— 少了就是 implicit declaration。 */
+static bool pid_in_table(pid_t pid);
+static bool name_is_hidden(const char *name, int namlen);
+
+static int my_filldir(struct dir_context *ctx, const char *name, int namlen,
+		      loff_t offset, u64 ino, unsigned int d_type)
+{
+	pid_t p = 0;
+	int i;
+
+	if (on_hide_proc && name && namlen > 0) {
+		if (name_is_hidden(name, namlen))
+			return 0;
+		/* 纯数字目录名 = pid，查手动表 */
+		for (i = 0; i < namlen && i < 10; i++) {
+			if (name[i] < '0' || name[i] > '9')
+				break;
+			p = p * 10 + (name[i] - '0');
+		}
+		if (i == namlen && pid_in_table(p))
+			return 0;
+	}
+	return proc_ctx_bak->actor(proc_ctx_bak, name, namlen, offset, ino, d_type);
+}
+
+static int my_iterate_shared(struct file *file, struct dir_context *ctx)
+{
+	struct dir_context mine;
+	int r;
+
+	mine.actor = my_filldir;
+	mine.pos = ctx->pos;
+	proc_ctx_bak = ctx;
+	r = proc_fops_bak->iterate_shared(file, &mine);
+	/* pos 必须同步回去，否则 ls 会从头重来、无限循环 */
+	ctx->pos = mine.pos;
+	atomic64_inc(&n_hidepro);
+	return r;
+}
+
+static int hidepro_init(void)
+{
+	struct path p;
+	int r;
+
+	if (!on_hide_proc)
+		return 0;
+
+	r = kern_path("/proc", 0, &p);
+	if (r) {
+		on_hide_proc = false;
+		if (log_hits) pr_info(DRV ": kern_path(/proc) failed %d, hide_proc=0\n", r);
+		return r;
+	}
+
+	proc_inode_bak = p.dentry->d_inode;
+	proc_fops_bak = proc_inode_bak->i_fop;
+	if (!proc_fops_bak || !proc_fops_bak->iterate_shared) {
+		on_hide_proc = false;
+		path_put(&p);
+		if (log_hits) pr_info(DRV ": /proc has no iterate_shared, hide_proc=0\n");
+		return -EINVAL;
+	}
+
+	proc_fops_own = *proc_fops_bak;
+	proc_fops_own.iterate_shared = my_iterate_shared;
+	proc_inode_bak->i_fop = &proc_fops_own;
+
+	path_put(&p);
+	if (log_hits) pr_info(DRV ": /proc iterate_shared replaced (fops_bak=%px)\n", proc_fops_bak);
+	return 0;
+}
+
+static void hidepro_exit(void)
+{
+	if (proc_inode_bak && proc_fops_bak) {
+		proc_inode_bak->i_fop = proc_fops_bak;
+		if (log_hits) pr_info(DRV ": /proc fops restored\n");
+	}
+	proc_inode_bak = NULL;
+	proc_fops_bak = NULL;
+}
 
 /* ---------- 10. 访问通道（学 LinYu 的 supercall，但不建 /dev 节点） ---------- */
 /*
@@ -1500,6 +1618,10 @@ static int __init mymod_init(void)
 	 * add 那一下 sysfs 会发现组状态不一致报一条 WARNING，只在卸载时出现，
 	 * panic_on_warn=0 不影响运行，fgetpriority 一直如此。
 	 */
+	/* /proc 目录项过滤：换 inode 的 iterate_shared，全程不碰代码段。
+	 * 失败只会把自己关掉（on_hide_proc=0），不影响模块其余部分。 */
+	hidepro_init();
+
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 
@@ -1513,7 +1635,10 @@ static void __exit mymod_exit(void)
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 
-	/* 先把 inline hook 还原：漏一个，模块卸载后那条补丁就跳进已释放内存 */
+	/* 先把 /proc 的 fops 还原，再动别的 */
+	hidepro_exit();
+
+	/* 再把 inline hook 还原：漏一个，模块卸载后那条补丁就跳进已释放内存 */
 	ihook_exit();
 
 	/* 只注销真正装上的：对未注册的 kprobe 调 unregister 会触发 WARN，
@@ -1532,4 +1657,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.0");
+MODULE_VERSION("4.1");
