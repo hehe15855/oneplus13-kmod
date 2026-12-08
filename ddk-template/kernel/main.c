@@ -1958,7 +1958,7 @@ static int shadow_prepare(struct mm_struct *mm, unsigned long va)
 }
 
 /* ── abort handler：返回非 0 = 不执行原 do_mem_abort ── */
-static long ih_abort_handler(const struct pt_regs *regs)
+long ih_abort_handler(const struct pt_regs *regs)
 {
 	struct pt_regs *r = (struct pt_regs *)regs;
 	unsigned long addr;
@@ -2022,13 +2022,11 @@ static int shadow_arm_at(unsigned long va)
 
 	if (ih_install(&ih_abort, &ih_abort_ptr, "do_mem_abort",
 		       (void *)ih_abort_thunk)) {
-		pr_err(DRV ": shadow: hook do_mem_abort failed
-");
+		pr_err(DRV ": shadow: hook do_mem_abort failed\n");
 		return -EIO;
 	}
 	shadow.armed = true;
-	pr_info(DRV ": shadow armed va=0x%lx ghost=%px
-", shadow.va, shadow.ghost);
+	pr_info(DRV ": shadow armed va=0x%lx ghost=%px\n", shadow.va, shadow.ghost);
 	return 0;
 }
 
