@@ -386,20 +386,26 @@ static bool vpid_is_ours(pid_t nr)
 /* kill(pid, sig)：参数在用户 pt_regs 里，x0=pid x1=sig */
 static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 {
+	struct pt_regs tmp;
 	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
 	this_cpu_write(hit_kind, HIT_NONE);
 	if (!on_kill || !protect_pid || !r)
 		return 0;
 
-	/* v6.0 实测：x0 是内核栈上的 pt_regs 指针。
-	 * 这里只读它的两个字段，不碰页表、不查 pid 表、不拿锁。
-	 * 用 protect_pid 数字比较，避免 find_get_pid 在 kprobe 上下文里的风险。 */
+	/* 第一道：地址范围检查，挡掉所有用户态地址 */
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
-	if ((pid_t)r->regs[0] != protect_pid)
+
+	/* 第二道：安全读。copy_from_kernel_nofault 读不到就返回错误，
+	 * 不会因为内核地址里某块未映射而触发 Oops。
+	 * 这里只读 sizeof(struct pt_regs)，不碰页表之外的东西。 */
+	if (copy_from_kernel_nofault(&tmp, r, sizeof(tmp)))
 		return 0;
-	if ((int)r->regs[1] != 0)
+
+	if ((pid_t)tmp.regs[0] != protect_pid)
+		return 0;
+	if ((int)tmp.regs[1] != 0)
 		return 0;
 	this_cpu_write(hit_kind, HIT_KILL);
 	return 0;
@@ -1962,7 +1968,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.2");
+MODULE_VERSION("6.3");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
