@@ -399,8 +399,7 @@ static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": killpre x0=%lx x1=%lx x2=%lx x3=%lx
-",
+		pr_info(DRV ": killpre x0=%lx x1=%lx x2=%lx x3=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
 	}
@@ -425,8 +424,7 @@ static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": tkillpre x0=%lx x1=%lx x2=%lx
-",
+		pr_info(DRV ": tkillpre x0=%lx x1=%lx x2=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2]);
 	}
@@ -451,8 +449,7 @@ static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": tgkillpre x0=%lx x1=%lx x2=%lx x3=%lx
-",
+		pr_info(DRV ": tgkillpre x0=%lx x1=%lx x2=%lx x3=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
 	}
@@ -477,8 +474,7 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": attrpre x0=%lx x1=%lx x2=%lx
-",
+		pr_info(DRV ": attrpre x0=%lx x1=%lx x2=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2]);
 	}
