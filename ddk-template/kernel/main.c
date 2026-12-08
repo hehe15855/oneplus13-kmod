@@ -979,7 +979,7 @@ long ih_connect_handler(const struct pt_regs *regs)
 		return 0;
 
 	port = ntohs(hdr[1]);
-	if (port == 27042 || port == 27043) {
+	if (port == 27042 || port == 27043 || port == 38888) {
 		atomic64_inc(&n_connect);
 		return -ECONNREFUSED;
 	}
@@ -1924,7 +1924,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.4");
+MODULE_VERSION("5.5");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
