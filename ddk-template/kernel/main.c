@@ -47,13 +47,13 @@ static bool on_comm = true;
 module_param(on_comm, bool, 0644);
 static bool on_status = true;
 module_param(on_status, bool, 0644);
-static bool on_tcp;
+static bool on_tcp = true;
 module_param(on_tcp, bool, 0644);
 
 static unsigned int uid_min = 10000;
 module_param(uid_min, uint, 0644);
 
-static bool on_adb;
+static bool on_adb = true;
 module_param(on_adb, bool, 0644);
 
 static bool log_hits;
@@ -1173,6 +1173,15 @@ static struct kprobe kp_unix = { .symbol_name = "unix_seq_show",
 
 
 static bool on_hide_proc = true;
+
+/* /proc 目录项与 lookup 那两层。
+ *
+ * 默认关闭 —— 实测它会卡开机：
+ *   post-fs-data 阶段 VFS 还没完全就绪就 kern_path("/proc")，
+ *   同时 init 正在遍历 /proc，换 i_fop/i_op 会和它抢锁。
+ *
+ * 代码留着，等懒加载做出来再开。 */
+static bool on_hidepro;
 module_param(on_hide_proc, bool, 0644);
 
 /* ---------- 10b. /proc 目录项过滤（学 kprochide：换 iterate_shared 指针） ---------- */
@@ -1765,7 +1774,8 @@ static int __init mymod_init(void)
 	 */
 	/* /proc 目录项过滤：换 inode 的 iterate_shared，全程不碰代码段。
 	 * 失败只会把自己关掉（on_hide_proc=0），不影响模块其余部分。 */
-	hidepro_init();
+	if (on_hidepro)
+		hidepro_init();
 
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
@@ -1781,7 +1791,8 @@ static void __exit mymod_exit(void)
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 
 	/* 先把 /proc 的 fops 还原，再动别的 */
-	hidepro_exit();
+	if (on_hidepro)
+		hidepro_exit();
 
 	/* 再把 inline hook 还原：漏一个，模块卸载后那条补丁就跳进已释放内存 */
 	ihook_exit();
@@ -1802,4 +1813,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.5");
+MODULE_VERSION("4.6");
