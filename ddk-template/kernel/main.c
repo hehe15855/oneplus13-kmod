@@ -54,7 +54,7 @@ module_param(on_adb, bool, 0644);
 static bool log_hits;
 module_param(log_hits, bool, 0644);
 
-static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total;
+static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 
 static const char *const sus_tokens[] = {
 	"frida", "gum-js", "gum_j", "gumjs", "xposed", "lspd", "riru", "magisk", "zygisk",
