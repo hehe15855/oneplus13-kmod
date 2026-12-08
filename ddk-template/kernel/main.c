@@ -41,7 +41,7 @@
 #define DRV "mymod"
 
 static bool on_maps = true;
-static bool on_comm;
+static bool on_comm = true;
 module_param(on_comm, bool, 0644);
 static bool on_status;
 module_param(on_status, bool, 0644);
@@ -1457,21 +1457,28 @@ static int __init mymod_init(void)
 		return -ENODEV;
 	}
 
-	if (arm(&kp_comm)) {
+	/* 改 buf 层的五个挂点，开关关了就不注册。
+	 *
+	 * 原来是无条件 arm()，handler 进去看开关再 return 0 —— 功能上等价，
+	 * 但那五个 kprobe 会实实在在挂在 tcp4_seq_show / unix_seq_show 上，
+	 * 挂载 debugfs 后 /sys/kernel/debug/kprobes/list 里一条条列得清清楚楚。
+	 * 现在开关为 false 就一个都不注册，列表是空的。
+	 */
+	if (on_comm && arm(&kp_comm)) {
 		soft_fail++;
 		on_comm = false;
 	}
-	if (arm(&kp_stat)) {
+	if (on_status && arm(&kp_stat)) {
 		soft_fail++;
 		on_status = false;
 	}
-	if (arm(&kp_tcp)) {
+	if (on_tcp && arm(&kp_tcp)) {
 		soft_fail++;
 		on_tcp = false;
 	}
-	if (arm(&kp_tcp6))
+	if (on_tcp && arm(&kp_tcp6))
 		soft_fail++;
-	if (arm(&kp_unix)) {
+	if (on_adb && arm(&kp_unix)) {
 		soft_fail++;
 		on_adb = false;
 	}
@@ -1522,4 +1529,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("3.4-ddk-both-hide");
+MODULE_VERSION("3.8");
