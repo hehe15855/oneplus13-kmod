@@ -610,6 +610,9 @@ __asm__(
  */
 static bool on_ihook = true;
 
+/* kobject_del 之后要记住原来的父节点，exit 时按它加回去 */
+static struct kobject *mymod_parent_backup;
+
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
 static ih_patch_arr_fn ih_patch_arr;
 
@@ -1477,16 +1480,19 @@ static int __init mymod_init(void)
 		pr_info(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
 
-	/* 不碰 sysfs 的 kobject。
+	/* 把 /sys/module/mymod 从 sysfs 摘掉。
 	 *
-	 * 原来这里用 kobject_del 摘 /sys/module/mymod，exit 时再 kobject_add 回去，
-	 * 会被 sysfs 撞见 parameters/sections 组状态不一致，刷出
-	 *   "sysfs group 'parameters' not found for kobject 'mymod'"
-	 * 与 fgetpriority 当年那条 WARNING 同款；panic_on_oops=1 下 WARN 升级即重启。
+	 * 这一层 SUSFS 不管 —— 实测它自己的 susfs_guard_lkm 在 /sys/module 里
+	 * 就是露着的，它的 hide_modules 只处理 /proc/modules 和 /proc/kallsyms。
+	 * fgetpriority 和 kernelsu 都是靠 kobject_del 自己摘的，这里跟它们一样。
 	 *
-	 * /sys/module 和 /proc/modules 现在都交给 SUSFS：load.sh 往
-	 * /proc/susfs_hide_modules 里 "add mymod"，它的 hide_modules 同时处理两处。 */
-
+	 * 代价：exit 里必须 kobject_add 回去，否则内核的 mod_sysfs_teardown
+	 * 会对一个已经删掉的 kobject 再操作一次。加回去那一下 sysfs 会发现
+	 * parameters/sections 组状态不一致，报一条 WARNING —— 那条只在卸载时
+	 * 出现，panic_on_warn=0 下不影响运行，fgetpriority 一直如此。
+	 */
+	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
+	kobject_del(&THIS_MODULE->mkobj.kobj);
 
 	return 0;
 }
@@ -1495,7 +1501,11 @@ static void __exit mymod_exit(void)
 {
 
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
-	/* 没有 kobject_del 过，也就不需要 add 回来 */
+	/* 按备份的父节点加回去，让内核的 teardown 能正常走完 */
+	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
+		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)
+");
+
 	/* 先把 inline hook 还原：漏一个，模块卸载后那条补丁就跳进已释放内存 */
 	ihook_exit();
 
@@ -1515,4 +1525,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("3.3-ddk-susfs-hide");
+MODULE_VERSION("3.4-ddk-both-hide");
