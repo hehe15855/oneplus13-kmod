@@ -32,6 +32,9 @@
 #include <linux/sched/task.h>
 #include <asm/set_memory.h>
 #include <asm/cacheflush.h>
+#include <asm/pgtable.h>
+#include <asm/pgtable-prot.h>
+#include <asm/tlbflush.h>
 #include <linux/moduleloader.h>
 #include <linux/kallsyms.h>
 
@@ -610,6 +613,77 @@ static bool on_ihook = true;
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
 static ih_patch_arr_fn ih_patch_arr;
 
+/*
+ * ---------- BTI：清掉页的 guarded 属性 ----------
+ *
+ * ARM64 的 BTI 规定：任何 br 跳到的目标，第一条指令必须是 bti j/c。
+ * 我们的跳板是 module_alloc 出来的裸页，没有 bti 标记；而目标函数入口
+ * 被换成 br x16 之后，那条 br 过去就会触发 BTI 异常。内核 panic_on_oops=1，
+ * 于是表现为「一装上就重启」。
+ *
+ * SUSFS 的做法是把这两页的 PTE_GP 位清掉（hk_inline_guard 就是干这个的，
+ * 注释写得很清楚：「value alone is not writable」——要改的是页表项本身）。
+ * 这里照做：装之前清、卸之后恢复。
+ */
+struct bti_guard {
+	unsigned long page;
+	pte_t *pte;
+	pteval_t old;
+	bool active;
+};
+
+static int bti_unguard(struct bti_guard *g, unsigned long addr)
+{
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *pte;
+	pteval_t val;
+
+	memset(g, 0, sizeof(*g));
+	g->page = addr & PAGE_MASK;
+
+	pgd = pgd_offset_k(addr);
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -EFAULT;
+	p4d = p4d_offset(pgd, addr);
+	if (!p4d || p4d_none(*p4d) || p4d_bad(*p4d))
+		return -EFAULT;
+	pud = pud_offset(p4d, addr);
+	if (pud_none(*pud) || pud_bad(*pud))
+		return -EFAULT;
+	pmd = pmd_offset(pud, addr);
+	if (pmd_none(*pmd) || pmd_bad(*pmd))
+		return -EFAULT;
+	pte = pte_offset_kernel(pmd, addr);
+	if (!pte || pte_none(*pte))
+		return -EFAULT;
+
+	val = pte_val(*pte);
+	g->pte = pte;
+	g->old = val;
+	g->active = true;
+
+	if (!(val & PTE_GP))
+		return 0;	/* 本来就没 guard，不用动 */
+
+	set_pte(pte, __pte(val & ~(pteval_t)PTE_GP));
+	flush_tlb_kernel_range(g->page, g->page + PAGE_SIZE);
+	return 1;		/* 1 = 真的清掉了 */
+}
+
+static void bti_reguard(struct bti_guard *g)
+{
+	if (!g->active || !g->pte)
+		return;
+	g->active = false;
+	if (!(g->old & PTE_GP))
+		return;
+	set_pte(g->pte, __pte(g->old));
+	flush_tlb_kernel_range(g->page, g->page + PAGE_SIZE);
+}
+
 struct ihook {
 	const char *sym;
 	void *target;
@@ -617,6 +691,8 @@ struct ihook {
 	u32 backup[4];
 	void *tramp;
 	bool installed;
+	struct bti_guard g_tramp;
+	struct bti_guard g_target;
 };
 
 /* 给汇编跳板读的 tramp 指针；used 防止被优化掉，汇编里只按名字引用 */
@@ -831,11 +907,14 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 		return -ENOMEM;
 	memset(h->tramp, 0, PAGE_SIZE);
 	t = (u32 *)h->tramp;
+	/* bti j 必须在最前面：ARM64 的 BTI 要求 br 跳到的目标第一条是 bti，
+	 * 否则就是内核态异常。原函数的 4 条指令因此整体后移一格。 */
+	t[0] = 0xD50324DFu;            /* bti j */
 	for (i = 0; i < 4; i++)
-		t[i] = h->backup[i];
-	t[4] = 0x58000050u;            /* ldr x16, #8 */
-	t[5] = 0xD61F0200u;            /* br  x16     */
-	*(u64 *)&t[6] = (u64)h->target + 16;
+		t[i + 1] = h->backup[i];
+	t[5] = 0x58000050u;            /* ldr x16, #8 */
+	t[6] = 0xD61F0200u;            /* br  x16     */
+	*(u64 *)&t[7] = (u64)h->target + 16;
 	/* 先可执行，再刷 icache —— 顺序反了 CPU 可能取到还没刷新的空页。
 	 * module_alloc 给的是 PAGE_KERNEL（不可执行）；这里失败就等于补丁打上去
 	 * 也会在 CPU 取指时 SIGILL，所以必须当场放弃，不能只 warn 了事。 */
@@ -845,8 +924,13 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 		h->tramp = NULL;
 		return -EIO;
 	}
-	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 32);
+	flush_icache_range((unsigned long)h->tramp, (unsigned long)h->tramp + 48);
 	*slot = h->tramp;
+
+	/* BTI：清掉跳板页和目标页的 guarded 属性。顺序必须在 patch 之前 ——
+	 * 补丁一生效，随时可能有 br 跳到跳板上，那时再清就晚了。 */
+	bti_unguard(&h->g_tramp, (unsigned long)h->tramp);
+	bti_unguard(&h->g_target, (unsigned long)h->target);
 
 	/* 打补丁：ldr x16,#8 ; br x16 ; .quad replace */
 	patch[0] = 0x58000050u;
@@ -856,6 +940,8 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	if (ret) {
 		if (log_hits) pr_info(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
 		ih_write4(h->target, h->backup);
+		bti_reguard(&h->g_target);
+		bti_reguard(&h->g_tramp);
 		p_set_memory_nx((unsigned long)h->tramp, 1);
 		p_module_memfree(h->tramp);
 		h->tramp = NULL;
@@ -980,6 +1066,9 @@ static int ihook_exit(void)
 			continue;
 		}
 		h->installed = false;
+		/* 先把两个页的 guarded 属性恢复回去，再释放跳板 */
+		bti_reguard(&h->g_target);
+		bti_reguard(&h->g_tramp);
 		if (log_hits) pr_info(DRV ": ihook %s restored\n", h->sym);
 		if (h->tramp) {
 			p_set_memory_nx((unsigned long)h->tramp, 1);
