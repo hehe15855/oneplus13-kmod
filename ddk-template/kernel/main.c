@@ -46,22 +46,16 @@
 
 static bool on_maps = true;
 static bool on_status = true;
-module_param(on_status, bool, 0644);
 static bool on_tcp = true;
-module_param(on_tcp, bool, 0644);
 
 static unsigned int uid_min = 10000;
-module_param(uid_min, uint, 0644);
 
 static bool on_adb = true;
-module_param(on_adb, bool, 0644);
 
 static bool log_hits;
-module_param(log_hits, bool, 0644);
 
 /* connect 拦截：挡端口探测 */
 static bool on_connect = true;
-module_param(on_connect, bool, 0644);
 
 static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 
@@ -75,8 +69,10 @@ static const char *const sus_tokens[] = {
  * sus_tokens 里的特征串一个都不命中，vpid_is_ours() 就认为"不是自己人"，
  * kill 探活直接放行 —— 改名躲了检测方，也躲了自己的模块。
  * 解法：把实际用的名字显式列进来，由 load.sh 从 config 传入。 */
-static char *protect_comm = "fs18";
-module_param(protect_comm, charp, 0644);
+static char protect_comm_buf[64] = "fs18";
+static char *protect_comm = protect_comm_buf;
+static int protect_pid;
+static void load_config(void);
 
 static bool comm_in_list(const char *comm, const char *list)
 {
@@ -339,10 +335,7 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
  * 这里把这两招对自家人掐掉。只有 sig==0 的探活会被拦，真发信号一律放行。
  */
 static bool on_kill = true;
-module_param(on_kill, bool, 0644);
 static bool on_attr = true;
-module_param(on_attr, bool, 0644);
-module_param(on_maps, bool, 0644);
 
 static atomic64_t n_kill, n_attr, n_connect;
 
@@ -393,16 +386,22 @@ static bool vpid_is_ours(pid_t nr)
 /* kill(pid, sig)：参数在用户 pt_regs 里，x0=pid x1=sig */
 static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	static bool once;
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
 	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_kill || !uid_is_app())
+	if (!on_kill || !protect_pid || !r)
 		return 0;
-	if (!once) {
-		once = true;
-		pr_info(DRV ": killpre x0=%lx x1=%lx x2=%lx x3=%lx\n",
-			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
-			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
-	}
+
+	/* v6.0 实测：x0 是内核栈上的 pt_regs 指针。
+	 * 这里只读它的两个字段，不碰页表、不查 pid 表、不拿锁。
+	 * 用 protect_pid 数字比较，避免 find_get_pid 在 kprobe 上下文里的风险。 */
+	if ((unsigned long)r < 0xffff000000000000UL)
+		return 0;
+	if ((pid_t)r->regs[0] != protect_pid)
+		return 0;
+	if ((int)r->regs[1] != 0)
+		return 0;
+	this_cpu_write(hit_kind, HIT_KILL);
 	return 0;
 }
 
@@ -424,7 +423,7 @@ static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": tkillpre x0=%lx x1=%lx x2=%lx\n",
+		pr_debug(DRV ": tkillpre x0=%lx x1=%lx x2=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2]);
 	}
@@ -449,7 +448,7 @@ static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": tgkillpre x0=%lx x1=%lx x2=%lx x3=%lx\n",
+		pr_debug(DRV ": tgkillpre x0=%lx x1=%lx x2=%lx x3=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
 	}
@@ -474,41 +473,13 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	if (!once) {
 		once = true;
-		pr_info(DRV ": attrpre x0=%lx x1=%lx x2=%lx\n",
+		pr_debug(DRV ": attrpre x0=%lx x1=%lx x2=%lx\n",
 			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
 			(unsigned long)regs->regs[2]);
 	}
 	return 0;
 }
 
-/* security_task_kill(struct task_struct *p, struct kernel_siginfo *info,
- *                    int sig, const struct cred *cred)
- * ARM64: x0=p, x1=info, x2=sig, x3=cred
- *
- * LSM 的 task_kill 入口。kill/tkill/tgkill/pidfd_send_signal 都从这里过。
- * 第一个参数是内核 task_struct，不碰用户内存、不查 pid 表、不拿锁。
- */
-static int tk_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct task_struct *t = (struct task_struct *)regs->regs[0];
-	int sig = (int)regs->regs[2];
-
-	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_kill || sig != 0 || !t || !uid_is_app())
-		return 0;
-	if (protect_comm && comm_in_list(t->comm, protect_comm))
-		this_cpu_write(hit_kind, HIT_KILL);
-	return 0;
-}
-
-static void tk_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	if (this_cpu_read(hit_kind) != HIT_KILL)
-		return;
-	regs->regs[0] = (unsigned long)(-ESRCH);
-	this_cpu_write(hit_kind, HIT_NONE);
-	atomic64_inc(&n_kill);
-}
 
 static void attr_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
@@ -613,7 +584,7 @@ __asm__(
  *   4) 补丁失败立刻写回原 16 字节；卸载还原失败返回错误、不让卸
  *   5) 跳板内存卸载时 module_memfree，不泄漏
  */
-static bool on_ihook = true;
+static bool on_ihook;
 
 /* kobject_del 之后要记住原来的父节点，exit 时按它加回去 */
 static struct kobject *mymod_parent_backup;
@@ -820,7 +791,7 @@ static int __maybe_unused my_resolve_symbols(void)
 		       !!p_set_memory_nx, !!p_patch_text);
 		return -ENOENT;
 	}
-	if (log_hits) pr_info(DRV ": symbols resolved via /proc/kallsyms\n");
+	if (log_hits) pr_debug(DRV ": symbols resolved via /proc/kallsyms\n");
 	return 0;
 }
 
@@ -900,21 +871,21 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	h->replace = replace;
 	h->target = ih_lookup(sym);
 	if (!h->target) {
-		if (log_hits) pr_info(DRV ": ihook %s: symbol not found\n", sym);
+		if (log_hits) pr_debug(DRV ": ihook %s: symbol not found\n", sym);
 		return -ENOENT;
 	}
 	if (!ih_patch_arr) {
-		if (log_hits) pr_info(DRV ": ihook %s: patch_text unavailable\n", sym);
+		if (log_hits) pr_debug(DRV ": ihook %s: patch_text unavailable\n", sym);
 		return -ENOSYS;
 	}
 	memcpy(h->backup, h->target, 16);
 	if (ih_already_hooked(h->backup)) {
-		if (log_hits) pr_info(DRV ": ihook %s: already hooked by someone else, skip\n", sym);
+		if (log_hits) pr_debug(DRV ": ihook %s: already hooked by someone else, skip\n", sym);
 		return -EBUSY;
 	}
 	for (i = 0; i < 4; i++) {
 		if (ih_is_pcrel(h->backup[i])) {
-			if (log_hits) pr_info(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
+			if (log_hits) pr_debug(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
 			return -EINVAL;
 		}
 	}
@@ -956,7 +927,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	*(u64 *)&patch[2] = (u64)replace;
 	ret = ih_write4(h->target, patch);
 	if (ret) {
-		if (log_hits) pr_info(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
+		if (log_hits) pr_debug(DRV ": ihook %s: patch failed (%d), rollback\n", sym, ret);
 		ih_write4(h->target, h->backup);
 		bti_reguard(&h->g_target);
 		bti_reguard(&h->g_tramp);
@@ -967,7 +938,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 		return -EIO;
 	}
 	h->installed = true;
-	if (log_hits) pr_info(DRV ": ihook %s installed at %px -> %px\n", sym, h->target, replace);
+	if (log_hits) pr_debug(DRV ": ihook %s installed at %px -> %px\n", sym, h->target, replace);
 	return 0;
 }
 
@@ -1117,7 +1088,7 @@ static int ihook_init(void)
 		return 0;
 	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
 	if (!ih_patch_arr) {
-		if (log_hits) pr_info(DRV ": ihook: no patch_text, fall back to kprobe\n");
+		if (log_hits) pr_debug(DRV ": ihook: no patch_text, fall back to kprobe\n");
 		return 0;
 	}
 	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
@@ -1131,7 +1102,7 @@ static int ihook_init(void)
 	/* connect 是额外的一层，不计入 4/4 的判断 —— 装不上不该让整个
 	 * 探活层退回 kprobe。失败只是少一层防护，记日志即可。 */
 	if (ih_install(&ih_connect, &ih_connect_ptr, "__arm64_sys_connect", (void *)ih_connect_thunk)) {
-		if (log_hits) pr_info(DRV ": connect hook unavailable, port probe stays open\n");
+		if (log_hits) pr_debug(DRV ": connect hook unavailable, port probe stays open\n");
 	}
 
 	/* filldir64 · /proc 目录项过滤。
@@ -1139,7 +1110,7 @@ static int ihook_init(void)
 	 * 地址必须落在内核代码段：kallsyms 里除了 VFS 那个 filldir64，
 	 * 还有 tango32 模块里的同名符号。挂错了直接弄坏目录遍历。
 	 */
-	if (log_hits) pr_info(DRV ": ihook %d/4 installed\n", ok);
+	if (log_hits) pr_debug(DRV ": ihook %d/4 installed\n", ok);
 	return ok;
 }
 
@@ -1175,7 +1146,7 @@ static int ihook_exit(void)
 		/* 先把两个页的 guarded 属性恢复回去，再释放跳板 */
 		bti_reguard(&h->g_target);
 		bti_reguard(&h->g_tramp);
-		if (log_hits) pr_info(DRV ": ihook %s restored\n", h->sym);
+		if (log_hits) pr_debug(DRV ": ihook %s restored\n", h->sym);
 		if (h->tramp) {
 			p_set_memory_nx((unsigned long)h->tramp, 1);
 			p_module_memfree(h->tramp);
@@ -1292,7 +1263,6 @@ static bool on_hide_proc = true;
  *
  * 代码留着，等懒加载做出来再开。 */
 static bool on_hidepro;
-module_param(on_hide_proc, bool, 0644);
 
 /* ---------- 10b. /proc 目录项过滤（学 kprochide：换 iterate_shared 指针） ---------- */
 /*
@@ -1406,14 +1376,14 @@ static int hidepro_init(void)
 	p_path_put  = (path_put_fn)kp_lookup("path_put");
 	if (!p_kern_path || !p_path_put) {
 		on_hide_proc = false;
-		if (log_hits) pr_info(DRV ": kern_path/path_put unavailable, hide_proc=0\n");
+		if (log_hits) pr_debug(DRV ": kern_path/path_put unavailable, hide_proc=0\n");
 		return -ENOSYS;
 	}
 
 	r = p_kern_path("/proc", 0, &p);
 	if (r) {
 		on_hide_proc = false;
-		if (log_hits) pr_info(DRV ": kern_path(/proc) failed %d, hide_proc=0\n", r);
+		if (log_hits) pr_debug(DRV ": kern_path(/proc) failed %d, hide_proc=0\n", r);
 		return r;
 	}
 
@@ -1422,7 +1392,7 @@ static int hidepro_init(void)
 	if (!proc_fops_bak || !proc_fops_bak->iterate_shared) {
 		on_hide_proc = false;
 		p_path_put(&p);
-		if (log_hits) pr_info(DRV ": /proc has no iterate_shared, hide_proc=0\n");
+		if (log_hits) pr_debug(DRV ": /proc has no iterate_shared, hide_proc=0\n");
 		return -EINVAL;
 	}
 
@@ -1438,11 +1408,11 @@ static int hidepro_init(void)
 
 	/* 第二层：名字解析。只改枚举的话 open("/proc/<pid>") 照样能开 */
 	if (hidepro_lookup_init(proc_inode_bak)) {
-		if (log_hits) pr_info(DRV ": lookup hook skipped\n");
+		if (log_hits) pr_debug(DRV ": lookup hook skipped\n");
 	}
 
 	p_path_put(&p);
-	if (log_hits) pr_info(DRV ": /proc iterate_shared replaced (fops_bak=%px)\n", proc_fops_bak);
+	if (log_hits) pr_debug(DRV ": /proc iterate_shared replaced (fops_bak=%px)\n", proc_fops_bak);
 	return 0;
 }
 
@@ -1496,7 +1466,7 @@ static int hidepro_lookup_init(struct inode *pi)
 	*proc_iops_own = *proc_iops_bak;
 	proc_iops_own->lookup = my_lookup;
 	pi->i_op = proc_iops_own;
-	if (log_hits) pr_info(DRV ": /proc i_op->lookup replaced\n");
+	if (log_hits) pr_debug(DRV ": /proc i_op->lookup replaced\n");
 	return 0;
 }
 
@@ -1508,7 +1478,7 @@ static void hidepro_lookup_exit(struct inode *pi)
 		pi->i_op = proc_iops_bak;
 		kfree(proc_iops_own);
 	} else if (log_hits) {
-		pr_info(DRV ": /proc i_op taken over, own leaked on purpose\n");
+		pr_debug(DRV ": /proc i_op taken over, own leaked on purpose\n");
 	}
 	proc_iops_own = NULL;
 	proc_iops_bak = NULL;
@@ -1532,14 +1502,14 @@ static void hidepro_exit(void)
 			/* 还是我们的：还原并释放，不留残留 */
 			proc_inode_bak->i_fop = proc_fops_bak;
 			kfree(proc_fops_own);
-			if (log_hits) pr_info(DRV ": /proc fops restored, own freed\n");
+			if (log_hits) pr_debug(DRV ": /proc fops restored, own freed\n");
 		} else {
 			/* 被别人覆盖了：i_fop 已经指向它，但它的 fops_bak 很可能
 			 * 正指着我们这块内存。释放就是野指针，谁调谁崩。
 			 * 所以故意不释放 —— 一次泄漏 sizeof(struct file_operations)，
 			 * 换别人不崩。
 			 */
-			if (log_hits) pr_info(DRV ": /proc fops taken over, own leaked on purpose\n");
+			if (log_hits) pr_debug(DRV ": /proc fops taken over, own leaked on purpose\n");
 		}
 	}
 	proc_inode_bak = NULL;
@@ -1787,12 +1757,11 @@ static struct kprobe kp_maps = {
 	.pre_handler = maps_pre,
 	.post_handler = maps_post,
 };
-static int kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err, kp_tk_err;
+static int kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err;
 static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
 static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
 static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
 static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
-static struct kprobe kp_tk     = { .symbol_name = "security_task_kill", .pre_handler = tk_pre, .post_handler = tk_post };
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 
@@ -1836,6 +1805,7 @@ static void disarm_all(void)
 
 static int __init mymod_init(void)
 {
+	load_config();
 	int crit_fail = 0, soft_fail = 0;
 
 	/*
@@ -1852,12 +1822,12 @@ static int __init mymod_init(void)
 
 		if (ih == 4) {
 			if (log_hits)
-				pr_info(DRV ": probe layer = inline (4/4), kprobe not armed\n");
+				pr_debug(DRV ": probe layer = inline (4/4), kprobe not armed\n");
 		} else {
 			if (ih > 0) {
 				ihook_exit();
 				if (log_hits)
-					pr_info(DRV ": inline partial %d/4, rolled back\n", ih);
+					pr_debug(DRV ": inline partial %d/4, rolled back\n", ih);
 			}
 			if ((kp_kill_err = arm(&kp_kill)))
 				crit_fail++;
@@ -1866,8 +1836,6 @@ static int __init mymod_init(void)
 			if ((kp_tgkill_err = arm(&kp_tgkill)))
 				crit_fail++;
 			if ((kp_attr_err = arm(&kp_attr)))
-				crit_fail++;
-			if ((kp_tk_err = arm(&kp_tk)))
 				crit_fail++;
 		}
 	} else {
@@ -1878,8 +1846,6 @@ static int __init mymod_init(void)
 		if ((kp_tgkill_err = arm(&kp_tgkill)))
 			crit_fail++;
 		if ((kp_attr_err = arm(&kp_attr)))
-			crit_fail++;
-		if ((kp_tk_err = arm(&kp_tk)))
 			crit_fail++;
 	}
 
@@ -1918,7 +1884,7 @@ static int __init mymod_init(void)
 	}
 
 	if (log_hits)
-		pr_info(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
+		pr_debug(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
 
 	/* 摘掉 /sys/module/mymod。
@@ -1948,7 +1914,7 @@ static int __init mymod_init(void)
 
 		if (tm) {
 			*tm &= ~(1u << 9);
-			pr_info(DRV ": tainted cleared, now=%u\n", *tm);
+			pr_debug(DRV ": tainted cleared, now=%u\n", *tm);
 		}
 	}
 
@@ -1956,9 +1922,9 @@ static int __init mymod_init(void)
 	 * 不新增任何 /proc 或 /sys 节点。 */
 	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
-	pr_info("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d kp_tk=%d on_kill=%d on_attr=%d protect=%s\n",
+	pr_debug("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
 		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
-		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err, kp_tk_err,
+		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err,
 		(int)on_kill, (int)on_attr,
 		protect_comm ? protect_comm : "-");
 
@@ -1984,7 +1950,7 @@ static void __exit mymod_exit(void)
 	 * 那条 WARN 落在 dmesg 里本身就是一条「有人动过内核」的线索。 */
 	disarm_all();
 	if (log_hits)
-		pr_info(DRV ": masks map=%lld comm=%lld status=%lld tcp=%lld\n",
+		pr_debug(DRV ": masks map=%lld comm=%lld status=%lld tcp=%lld\n",
 			(long long)atomic64_read(&n_map), (long long)atomic64_read(&n_comm),
 			(long long)atomic64_read(&n_stat), (long long)atomic64_read(&n_tcp));
 }
@@ -1996,7 +1962,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.1");
+MODULE_VERSION("6.2");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
@@ -2064,9 +2030,60 @@ MODULE_VERSION("6.1");
 #define SHADOW_EC_IABT_LOWER 0x20u
 
 static bool on_shadow;
-module_param(on_shadow, bool, 0644);
+
+/* 配置从 /data/adb/modules/mymod/config 读取。
+ * 为什么要这样：module_param 会在 /sys/module/<name>/parameters 建 sysfs 组，
+ * 而 SUSFS 把 /sys/module/<name> 藏了，内核建组失败会打
+ * "sysfs group 'parameters' not found" 并把模块名写进 Modules linked in
+ * —— 等于自己把名字抖出来。去掉 module_param 就没有这个组。 */
+static void load_config(void)
+{
+	struct file *f;
+	char buf[512];
+	loff_t pos = 0;
+	ssize_t n;
+	char *line, *nl, *eq, *k, *v;
+
+	f = filp_open("/data/adb/modules/mymod/config", O_RDONLY, 0);
+	if (IS_ERR(f))
+		return;
+	n = kernel_read(f, buf, sizeof(buf) - 1, &pos);
+	filp_close(f, NULL);
+	if (n <= 0)
+		return;
+	buf[n] = 0;
+
+	line = buf;
+	while (line && *line) {
+		nl = strchr(line, '\n');
+		if (nl)
+			*nl = 0;
+		eq = strchr(line, '=');
+		if (eq) {
+			*eq = 0;
+			k = line;
+			v = eq + 1;
+			if (!strcmp(k, "on_tcp")) on_tcp = (v[0] == '1');
+			else if (!strcmp(k, "on_status")) on_status = (v[0] == '1');
+			else if (!strcmp(k, "on_maps")) on_maps = (v[0] == '1');
+			else if (!strcmp(k, "on_kill")) on_kill = (v[0] == '1');
+			else if (!strcmp(k, "on_attr")) on_attr = (v[0] == '1');
+			else if (!strcmp(k, "on_connect")) on_connect = (v[0] == '1');
+			else if (!strcmp(k, "on_adb")) on_adb = (v[0] == '1');
+			else if (!strcmp(k, "on_hide_proc")) on_hide_proc = (v[0] == '1');
+			else if (!strcmp(k, "on_hidepro")) on_hidepro = (v[0] == '1');
+			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
+			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
+			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
+			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
+			else if (!strcmp(k, "protect_pid")) { int tmp; if (!kstrtoint(v, 10, &tmp)) protect_pid = tmp; }
+			else if (!strcmp(k, "protect_comm"))
+				strscpy(protect_comm_buf, v, sizeof(protect_comm_buf));
+		}
+		line = nl ? nl + 1 : NULL;
+	}
+}
 static ulong shadow_va;          /* 已废弃：改用 prctl(MC_SHADOW, va) */
-module_param(shadow_va, ulong, 0444);
 
 struct shadow_slot {
 	struct mm_struct *mm;
@@ -2205,7 +2222,7 @@ static int shadow_arm_at(unsigned long va)
 		return -EIO;
 	}
 	shadow.armed = true;
-	pr_info(DRV ": shadow armed va=0x%lx ghost=%px\n", shadow.va, shadow.ghost);
+	pr_debug(DRV ": shadow armed va=0x%lx ghost=%px\n", shadow.va, shadow.ghost);
 	return 0;
 }
 
@@ -2231,7 +2248,7 @@ static void shadow_disarm(void)
 		mmap_read_unlock(mm);
 	}
 	shadow.armed = false;
-	pr_info(DRV ": shadow disarmed hits=%lld\n",
+	pr_debug(DRV ": shadow disarmed hits=%lld\n",
 		(long long)atomic64_read(&shadow.hits));
 }
 
