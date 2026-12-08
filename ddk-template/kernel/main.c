@@ -1256,6 +1256,11 @@ static int my_iterate_shared(struct file *file, struct dir_context *ctx)
 	return r;
 }
 
+/* 这两个实现挂在 hidepro_init 之后，但 init 里就要用到 —— 先声明。
+ * （同类问题已经犯过五次，凡是"实现靠后、调用靠前"都必须在这里补。） */
+static int hidepro_lookup_init(struct inode *pi);
+static void hidepro_lookup_exit(struct inode *pi);
+
 static int hidepro_init(void)
 {
 	struct path p;
