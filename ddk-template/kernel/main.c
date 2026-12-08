@@ -290,6 +290,7 @@ static bool on_kill;
 module_param(on_kill, bool, 0644);
 static bool on_attr;
 module_param(on_attr, bool, 0644);
+module_param(on_maps, bool, 0644);
 
 static atomic64_t n_kill, n_attr;
 
