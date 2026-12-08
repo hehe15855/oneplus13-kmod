@@ -1199,10 +1199,12 @@ static struct dir_context *proc_ctx_bak;
 
 /* 这两个实现挂在文件后半段（pid 表在 1318、词表匹配在 1437），
  * my_filldir 在前，必须先声明 —— 少了就是 implicit declaration。 */
+static atomic64_t n_hidepro;   /* 定义在 hide_pids 那段，my_filldir 先用到 */
+
 static bool pid_in_table(pid_t pid);
 static bool name_is_hidden(const char *name, int namlen);
 
-static int my_filldir(struct dir_context *ctx, const char *name, int namlen,
+static bool my_filldir(struct dir_context *ctx, const char *name, int namlen,
 		      loff_t offset, u64 ino, unsigned int d_type)
 {
 	pid_t p = 0;
@@ -1210,7 +1212,7 @@ static int my_filldir(struct dir_context *ctx, const char *name, int namlen,
 
 	if (on_hide_proc && name && namlen > 0) {
 		if (name_is_hidden(name, namlen))
-			return 0;
+			return false;
 		/* 纯数字目录名 = pid，查手动表 */
 		for (i = 0; i < namlen && i < 10; i++) {
 			if (name[i] < '0' || name[i] > '9')
@@ -1218,7 +1220,7 @@ static int my_filldir(struct dir_context *ctx, const char *name, int namlen,
 			p = p * 10 + (name[i] - '0');
 		}
 		if (i == namlen && pid_in_table(p))
-			return 0;
+			return false;
 	}
 	return proc_ctx_bak->actor(proc_ctx_bak, name, namlen, offset, ino, d_type);
 }
@@ -1306,7 +1308,6 @@ struct mymod_status {
 static pid_t hide_pids[HIDE_MAX];
 static int hide_pid_cnt;
 static DEFINE_SPINLOCK(hide_lock);
-static atomic64_t n_hidepro;
 
 static bool pid_in_table(pid_t pid)
 {
