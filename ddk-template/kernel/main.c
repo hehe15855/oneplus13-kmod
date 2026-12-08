@@ -881,6 +881,31 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	return 0;
 }
 
+/* 还原 ih_install 做过的一切，顺序与安装相反。
+ *
+ * 影子页的 do_mem_abort hook 靠它卸掉。注意必须先还原目标函数的原指令，
+ * 再放掉跳板 —— 反过来的话，补丁还指着已释放的跳板，下一次中断就跳到野页。 */
+static void ih_remove(struct ihook *h)
+{
+	if (!h || !h->target || !h->tramp)
+		return;
+
+	/* 1. 先把原 4 条指令写回去，之后就不会再有人跳进跳板 */
+	ih_write4(h->target, h->backup);
+
+	/* 2. 恢复 BTI guarded 属性 */
+	bti_reguard(&h->g_target);
+	bti_reguard(&h->g_tramp);
+
+	/* 3. 跳板置回不可执行再释放 */
+	p_set_memory_nx((unsigned long)h->tramp, 1);
+	p_module_memfree(h->tramp);
+	h->tramp = NULL;
+	h->target = NULL;
+	h->installed = false;
+}
+
+
 /* handler 返回 0 = 交给原函数；非 0 = 直接把这个值返回给调用者。
  * inline hook 在 syscall 入口触发，current 就是发起调用的进程，所以
  * uid_is_app() 判的是调用方；参数在 pt_regs->regs[] 里，位置同 kprobe 版。
