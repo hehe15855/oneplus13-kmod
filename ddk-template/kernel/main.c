@@ -23,6 +23,7 @@
 #include <linux/uidgid.h>
 #include <linux/atomic.h>
 #include <linux/percpu.h>
+#include <linux/jiffies.h>
 #include <linux/string.h>
 #include <linux/kobject.h>
 #include <linux/pid.h>
@@ -56,9 +57,49 @@ static const char *const sus_tokens[] = {
 	"frida", "gum-js", "gum_j", "gumjs", "xposed", "lspd", "riru", "magisk", "zygisk",
 };
 
+struct saved_ctx {
+	struct vm_area_struct *vma;
+	struct file *file;
+	bool swapped;
+	size_t count;
+	unsigned long stamp;	/* pre 时刻的 jiffies，用于识别 pre/post 失配 */
+};
+static DEFINE_PER_CPU(struct saved_ctx, ctx);
+
 static inline bool uid_is_app(void)
 {
+	/* 中断上下文里 current 不代表「谁在读」，直接放行到不改写的分支，
+	 * 避免拿一个无意义 uid 去决定要不要动 seq_file 缓冲。 */
+	if (in_interrupt())
+		return false;
 	return from_kuid_munged(current_user_ns(), current_uid()) >= uid_min;
+}
+
+/*
+ * pre/post 区间是否可信。
+ *
+ * seq_file 在高频读取下会把 m->buf 写满后 flush 并重置 m->count，
+ * 而且 pre 与 post 之间可能被同一 CPU 上的另一次调用插队，覆盖 s->count。
+ * 一旦区间失真，直接拿它去改写 buf 就是越界写 —— 检测软件一压就崩。
+ * 所以每次改写前必须同时满足：
+ *   1) pre 与 post 属于同一次调用（jiffies 未跨 tick）
+ *   2) 起点与长度都落在 seq_file 现有缓冲区内
+ */
+static inline bool span_ok(struct seq_file *m, struct saved_ctx *s, size_t *start, size_t *len)
+{
+	if (!m || !m->buf || !m->size)
+		return false;
+	if (time_after(jiffies, s->stamp + 1))	/* 跨 tick 即视为失配 */
+		return false;
+	if (s->count > m->count)			/* 计数回退过，区间无意义 */
+		return false;
+	if (s->count >= m->size)			/* 起点已越过缓冲区 */
+		return false;
+	*start = s->count;
+	*len = m->count - s->count;
+	if (*len == 0 || *len > m->size - *start)	/* 长度越界 */
+		return false;
+	return true;
 }
 
 static bool has_sus(const char *s, size_t len)
@@ -90,13 +131,6 @@ static bool has_token(const char *s, size_t len, const char *t, size_t tl)
 }
 
 /* ---------- 共享上下文 ---------- */
-struct saved_ctx {
-	struct vm_area_struct *vma;
-	struct file *file;
-	bool swapped;
-	size_t count;
-};
-static DEFINE_PER_CPU(struct saved_ctx, ctx);
 
 /* ---------- 1. maps ---------- */
 static bool vma_is_sus(struct vm_area_struct *vma)
@@ -147,6 +181,7 @@ static int comm_pre(struct kprobe *p, struct pt_regs *regs)
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	s->count = (on_comm && m) ? m->count : 0;
+	s->stamp = jiffies;
 	return 0;
 }
 
@@ -156,15 +191,14 @@ static void comm_post(struct kprobe *p, struct pt_regs *regs, unsigned long flag
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	size_t start, len, i;
 
-	if (!on_comm || !m || !m->buf)
+	if (!on_comm || !uid_is_app())
 		return;
-	start = s->count;
-	if (m->count <= start)
+	if (!span_ok(m, s, &start, &len)) {
+		if (log_hits)
+			pr_info(DRV ": comm span rejected (stale or oob)\n");
 		return;
-	len = m->count - start;
+	}
 	if (!has_sus(m->buf + start, len))
-		return;
-	if (!uid_is_app())
 		return;
 	/* 整段换成 kworker，长度保持不变 */
 	for (i = 0; i < len; i++) {
@@ -184,6 +218,7 @@ static int status_pre(struct kprobe *p, struct pt_regs *regs)
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	s->count = (on_status && m) ? m->count : 0;
+	s->stamp = jiffies;
 	return 0;
 }
 
@@ -193,13 +228,9 @@ static void status_post(struct kprobe *p, struct pt_regs *regs, unsigned long fl
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	size_t start, len, i, klen = strlen(tracer_key);
 
-	if (!on_status || !m || !m->buf)
+	if (!on_status || !uid_is_app())
 		return;
-	start = s->count;
-	if (m->count <= start)
-		return;
-	len = m->count - start;
-	if (!uid_is_app())
+	if (!span_ok(m, s, &start, &len))
 		return;
 	if (len < klen || memcmp(m->buf + start, tracer_key, klen))
 		return;
@@ -220,6 +251,7 @@ static int tcp_pre(struct kprobe *p, struct pt_regs *regs)
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 	s->count = (on_tcp && m) ? m->count : 0;
+	s->stamp = jiffies;
 	if (log_hits)
 		pr_info(DRV ": tcp_pre m=%px count=%zu", m, m ? (size_t)m->count : 0);
 	return 0;
@@ -237,14 +269,13 @@ static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags
 			m ? (size_t)m->count : 0,
 			(unsigned int)from_kuid_munged(current_user_ns(), current_uid()),
 			uid_is_app() ? 1 : 0);
-	if (!on_tcp || !m || !m->buf)
+	if (!on_tcp || !uid_is_app())
 		return;
-	start = s->count;
-	if (m->count <= start)
+	if (!span_ok(m, s, &start, &len)) {
+		if (log_hits)
+			pr_info(DRV ": tcp span rejected (stale or oob)\n");
 		return;
-	len = m->count - start;
-	if (!uid_is_app())
-		return;
+	}
 	/* 69A2 = 27042, 69A3 = 27043 */
 	if (log_hits)
 		pr_info(DRV ": tcp hit uid_app=%d start=%zu count=%zu len=%zu",
@@ -253,12 +284,10 @@ static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags
 	    !has_token(m->buf + start, len, "69A2", 4) &&
 	    !has_token(m->buf + start, len, "69A3", 4))
 		return;
-	/* 整行回退：把这一段从缓冲区彻底抹掉 */
+	/* 整行回退：只回退 count，再抹掉这一个字节，不再碰整段（越界风险） */
 	m->count = start;
-	if (m->buf && start < m->size) {
+	if (m->buf && start < m->size)
 		m->buf[start] = 0;
-		memset(m->buf + start, 0, m->size - start);
-	}
 	if (log_hits)
 		pr_info(DRV ": tcp HIDDEN line, count now %zu", (size_t)m->count);
 	atomic64_inc(&n_tcp);
@@ -1294,4 +1323,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("1.9-ddk-tcpdiag");
+MODULE_VERSION("2.0-ddk-safe");
