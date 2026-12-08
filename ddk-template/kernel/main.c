@@ -386,26 +386,25 @@ static bool vpid_is_ours(pid_t nr)
 /* kill(pid, sig)：参数在用户 pt_regs 里，x0=pid x1=sig */
 static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs tmp;
 	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
 	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_kill || !protect_pid || !r)
+	if (!on_kill || protect_pid <= 0 || !r)
 		return 0;
 
-	/* 第一道：地址范围检查，挡掉所有用户态地址 */
+	/* 绝不能在这里用 copy_from_kernel_nofault：
+	 * 它内部走 uaccess/缺页路径，而 kprobe pre_handler 跑在
+	 * preempt 关闭、可能持有任意锁的上下文里。v6.3 就是这么崩的：
+	 * init 在 post-fs-data 阶段大量 kill，一进 handler 就卡死，
+	 * 看门狗复位，连开机动画都出不来。
+	 *
+	 * v6.0 实测 regs[0] = 0xffffffc0b8c53eb0，是内核栈上真实的
+	 * pt_regs，直接读两个字段是安全的。只保留范围检查挡用户态地址。 */
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
-
-	/* 第二道：安全读。copy_from_kernel_nofault 读不到就返回错误，
-	 * 不会因为内核地址里某块未映射而触发 Oops。
-	 * 这里只读 sizeof(struct pt_regs)，不碰页表之外的东西。 */
-	if (copy_from_kernel_nofault(&tmp, r, sizeof(tmp)))
+	if ((pid_t)r->regs[0] != protect_pid)
 		return 0;
-
-	if ((pid_t)tmp.regs[0] != protect_pid)
-		return 0;
-	if ((int)tmp.regs[1] != 0)
+	if ((int)r->regs[1] != 0)
 		return 0;
 	this_cpu_write(hit_kind, HIT_KILL);
 	return 0;
@@ -1968,7 +1967,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.3");
+MODULE_VERSION("6.4");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
