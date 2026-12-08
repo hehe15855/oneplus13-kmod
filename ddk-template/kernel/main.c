@@ -507,6 +507,10 @@ __asm__(
 	IH_THUNK(tkill, 2)
 	IH_THUNK(tgkill, 3)
 	IH_THUNK(attr, 4)
+	/* 影子页的 do_mem_abort 跳板。标签 7（1-4 是探活，5 prctl，6 filldir）。
+	 * 必须在这里用宏生成 —— ih_thunk.S 没进 Makefile（mymod-y 只有 main.o），
+	 * 靠它的话 ih_abort_thunk 就是未定义符号，insmod 直接 ENOENT。 */
+	IH_THUNK(abort, 7)
 );
 
 /* ---------- 7. inline hook：文本补丁 ---------- */
@@ -1842,7 +1846,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.0");
+MODULE_VERSION("5.1");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
