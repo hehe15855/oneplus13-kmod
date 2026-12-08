@@ -48,6 +48,9 @@ module_param(on_tcp, bool, 0644);
 static unsigned int uid_min = 10000;
 module_param(uid_min, uint, 0644);
 
+static bool on_adb = true;
+module_param(on_adb, bool, 0644);
+
 static bool log_hits;
 module_param(log_hits, bool, 0644);
 
@@ -94,6 +97,7 @@ enum { SPAN_COMM, SPAN_STATUS, SPAN_TCP, SPAN_UNIX, SPAN_NR };
 struct span_ctx {
 	size_t count;
 	unsigned long stamp;
+	unsigned int fail;	/* 连续失配次数；超阈值即自动关掉该入口 */
 };
 static DEFINE_PER_CPU(struct span_ctx, spans[SPAN_NR]);
 
@@ -106,22 +110,57 @@ static inline void span_begin(int k, struct seq_file *m, bool enabled)
 }
 
 /* 区间是否可信：同 tick、不回退、不越界。任一条不满足就放弃改写。 */
+#define SPAN_FAIL_LIMIT 200
+
+/* 槽位到开关的映射：自动降级时按这张表把对应能力关掉。 */
+static bool *span_switch(int k)
+{
+	switch (k) {
+	case SPAN_COMM:   return &on_comm;
+	case SPAN_STATUS: return &on_status;
+	case SPAN_TCP:    return &on_tcp;
+	case SPAN_UNIX:   return &on_adb;
+	}
+	return NULL;
+}
+
 static inline bool span_ok(int k, struct seq_file *m, size_t *start, size_t *len)
 {
 	struct span_ctx *p = &this_cpu_ptr(spans)[k];
 
-	if (!m || !m->buf || !m->size)
+	bool ok = true;
+
+	if (!m || !m->buf || !m->size) {
+		ok = false;
+	} else if (time_after(jiffies, p->stamp + 1)) {
+		ok = false;
+	} else if (p->count > m->count) {
+		ok = false;
+	} else if (p->count >= m->size) {
+		ok = false;
+	} else {
+		*start = p->count;
+		*len = m->count - p->count;
+		if (*len == 0 || *len > m->size - *start)
+			ok = false;
+	}
+
+	if (!ok) {
+		/* 同一入口连续失配，说明当前负载下拿不到可信区间。
+		 * 与其冒险写一次越界，不如直接关掉这一项 —— 少藏一层不会崩机。 */
+		if (++p->fail > SPAN_FAIL_LIMIT) {
+			bool *sw = span_switch(k);
+
+			if (sw && *sw) {
+				*sw = false;
+				if (log_hits)
+					pr_info(DRV ": span %d auto-disabled after %u rejects\n",
+						k, p->fail);
+			}
+		}
 		return false;
-	if (time_after(jiffies, p->stamp + 1))
-		return false;
-	if (p->count > m->count)
-		return false;
-	if (p->count >= m->size)
-		return false;
-	*start = p->count;
-	*len = m->count - p->count;
-	if (*len == 0 || *len > m->size - *start)
-		return false;
+	}
+	p->fail = 0;
 	return true;
 }
 
@@ -1056,10 +1095,6 @@ static void self_hide_exit(void)
  * adbd 的 socket（抽象名 @adb，或文件 socket /dev/socket/adbd）。
  * 属性那条路（init.svc.adbd / ro.debuggable）在内核碰不到，那是 userspace。
  */
-static bool on_adb = true;
-module_param(on_adb, bool, 0644);
-static atomic64_t n_adb;
-
 static int unix_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
@@ -1313,49 +1348,93 @@ static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 static struct kobject *mymod_parent_backup;
 
+/* LinYu 式：先探后装。
+ * 探不到符号就不注册 —— 一个装不上的入口留在体系里只会增加不确定行为。
+ */
+static bool sym_present(const char *name)
+{
+	return kp_lookup(name) != 0;
+}
+
+static int arm(struct kprobe *kp)
+{
+	if (!kp->symbol_name || !sym_present(kp->symbol_name))
+		return -ENOENT;
+	return register_kprobe(kp);
+}
+
+/* LinYu 式：失败即回滚。返回错误前先把已装的全部收回，不留半个模块。 */
+static void disarm_all(void)
+{
+	struct kprobe *all[] = {
+		&kp_comm, &kp_stat, &kp_tcp, &kp_tcp6, &kp_unix,
+		&kp_kill, &kp_tkill, &kp_tgkill, &kp_attr,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(all); i++)
+		if (all[i]->addr)
+			unregister_kprobe(all[i]);
+}
+
 static int __init mymod_init(void)
 {
-	int r2, r3, r4, r6, r7, r8, r9, r10, r11;
+	int crit_fail = 0, soft_fail = 0;
 
 	/*
-	 * A 版：只留 7 个 kprobe，每个符号在 kallsyms 里都唯一。
-	 * 砍掉的三样及理由：
-	 *   self_hide  —— m_show / s_show 各有 2~3 个同名符号，按名注册必失败；
-	 *                 而且 SUSFS 已经在删 /proc/modules 和 /proc/kallsyms 的行，重复。
-	 *   proc_lookup—— 要 filp_open("/proc/kallsyms")，两次崩溃最可疑的点。
-	 *   filldir64  —— 与 tango32 模块里的静态函数同名，挂错地址会崩。
+	 * 分组思路（学 LinYu 的「每层独立降级」）：
+	 *
+	 *   探活层 —— kill / tkill / tgkill / sched_getattr
+	 *     只改 syscall 的返回值，不碰任何共享缓冲，天然安全。
+	 *     四个全装不上才认为模块没有意义。
+	 *
+	 *   改 buf 层 —— comm / TracerPid / tcp / tcp6 / unix
+	 *     要在 seq_file 缓冲里动字节，属于高风险项。
+	 *     任何一个装不上，只把对应开关关掉，模块照常加载。
 	 */
-	r2  = register_kprobe(&kp_comm);
-	r3  = register_kprobe(&kp_stat);
-	r4  = register_kprobe(&kp_tcp);
-	r6  = register_kprobe(&kp_tcp6);
-	r11 = register_kprobe(&kp_unix);
-	/* 反探活：kill/tkill/tgkill 只拦 sig==0（探活信号），sched_getattr 只伪造自己 */
-	r7  = register_kprobe(&kp_kill);
-	r8  = register_kprobe(&kp_tkill);
-	r9  = register_kprobe(&kp_tgkill);
-	r10 = register_kprobe(&kp_attr);
+	if (arm(&kp_kill))
+		crit_fail++;
+	if (arm(&kp_tkill))
+		crit_fail++;
+	if (arm(&kp_tgkill))
+		crit_fail++;
+	if (arm(&kp_attr))
+		crit_fail++;
 
-	/* maps/smap 由 SUSFS 负责：它 inline hook 了 show_map_vma/show_smap，
-	 * 我们再往同一入口插 kprobe 会把它的跳转踩坏，整机重启。
-	 * 按「查漏补缺、不重复」的原则，这两项让给 SUSFS。 */
+	if (crit_fail >= 4) {
+		pr_err(DRV ": probe layer unavailable, refuse to load\n");
+		disarm_all();
+		return -ENODEV;
+	}
+
+	if (arm(&kp_comm)) {
+		soft_fail++;
+		on_comm = false;
+	}
+	if (arm(&kp_stat)) {
+		soft_fail++;
+		on_status = false;
+	}
+	if (arm(&kp_tcp)) {
+		soft_fail++;
+		on_tcp = false;
+	}
+	if (arm(&kp_tcp6))
+		soft_fail++;
+	if (arm(&kp_unix)) {
+		soft_fail++;
+		on_adb = false;
+	}
+
 	if (log_hits)
-		pr_info(DRV ": kprobe procfs comm=%d status=%d (maps/smap owned by SUSFS)\n", r2, r3);
-	if (log_hits)
-		pr_info(DRV ": kprobe net    tcp=%d tcp6=%d unix=%d\n", r4, r6, r11);
-	if (log_hits)
-		pr_info(DRV ": kprobe probe  kill=%d tkill=%d tgkill=%d attr=%d (uid>=%u)\n",
-		r7, r8, r9, r10, uid_min);
-	if (r11)
-		pr_warn(DRV ": unix_seq_show unavailable (%d), adb socket not hidden\n", r11);
-	if (r2 && r3 && r4 && r6)
-		return -EINVAL;
+		pr_info(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
+			4 - crit_fail, soft_fail, uid_min);
 
 	/* 从 sysfs 摘掉 /sys/module/mymod（与 fgetpriority 同做法） */
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 
-	/* 自身隐藏：/proc/modules(m_show) 与 /proc/kallsyms(s_show) 里不显示 mymod */
+	/* 自身隐藏：/proc/modules(m_show) 与 /proc/kallsyms(s_show) */
 	self_hide_init();
 
 	return 0;
@@ -1368,15 +1447,9 @@ static void __exit mymod_exit(void)
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
 		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
-	unregister_kprobe(&kp_unix);
-	unregister_kprobe(&kp_attr);
-	unregister_kprobe(&kp_tgkill);
-	unregister_kprobe(&kp_tkill);
-	unregister_kprobe(&kp_kill);
-	unregister_kprobe(&kp_tcp6);
-	unregister_kprobe(&kp_tcp);
-	unregister_kprobe(&kp_stat);
-	unregister_kprobe(&kp_comm);
+	/* 只注销真正装上的：对未注册的 kprobe 调 unregister 会触发 WARN，
+	 * 那条 WARN 落在 dmesg 里本身就是一条「有人动过内核」的线索。 */
+	disarm_all();
 	if (log_hits)
 		pr_info(DRV ": masks map=%lld comm=%lld status=%lld tcp=%lld\n",
 			(long long)atomic64_read(&n_map), (long long)atomic64_read(&n_comm),
@@ -1390,4 +1463,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("2.3-ddk-slots");
+MODULE_VERSION("2.5-ddk-linyu");
