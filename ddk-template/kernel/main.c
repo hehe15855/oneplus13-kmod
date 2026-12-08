@@ -285,10 +285,11 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	len = m->count - start;
 	if (!len)
 		return 0;
-	/* 69A2 = 27042, 69A3 = 27043 */
+	/* 69A2 = 27042, 69A3 = 27043, 97E8 = 38888 */
 	if (!has_sus(m->buf + start, len) &&
 	    !has_token(m->buf + start, len, "69A2", 4) &&
-	    !has_token(m->buf + start, len, "69A3", 4))
+	    !has_token(m->buf + start, len, "69A3", 4) &&
+	    !has_token(m->buf + start, len, "97E8", 4))
 		return 0;
 
 	/* 往后找行尾，把这一整行切掉 */
@@ -311,9 +312,9 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
  *   sched_getattr(pid) —— 调度属性能反推「有人提权在跑」
  * 这里把这两招对自家人掐掉。只有 sig==0 的探活会被拦，真发信号一律放行。
  */
-static bool on_kill;
+static bool on_kill = true;
 module_param(on_kill, bool, 0644);
-static bool on_attr;
+static bool on_attr = true;
 module_param(on_attr, bool, 0644);
 module_param(on_maps, bool, 0644);
 
@@ -1924,7 +1925,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.5");
+MODULE_VERSION("5.6");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
