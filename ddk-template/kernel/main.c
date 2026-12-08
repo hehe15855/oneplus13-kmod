@@ -43,7 +43,7 @@
 static bool on_maps = true;
 static bool on_comm = true;
 module_param(on_comm, bool, 0644);
-static bool on_status;
+static bool on_status = true;
 module_param(on_status, bool, 0644);
 static bool on_tcp;
 module_param(on_tcp, bool, 0644);
@@ -1529,4 +1529,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("3.8");
+MODULE_VERSION("3.9");
