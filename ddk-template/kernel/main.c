@@ -630,6 +630,10 @@ long ih_attr_handler(const struct pt_regs *regs);
 long ih_abort_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
 
+/* 影子页入口：定义在文件末尾，这里先声明 */
+static int shadow_arm_at(unsigned long va);
+static void shadow_disarm(void);
+
 /*
  * 用 kallsyms_on_each_symbol（导出）遍历符号表取地址。
  * 为什么不用 kprobe：aarch64_insn_patch_text 带 __kprobes 标记，在 kprobe
@@ -1775,8 +1779,7 @@ static int __init mymod_init(void)
 
 		if (tm) {
 			*tm &= ~(1u << 9);
-			pr_info(DRV ": tainted cleared, now=%u
-", *tm);
+			pr_info(DRV ": tainted cleared, now=%u\n", *tm);
 		}
 	}
 
