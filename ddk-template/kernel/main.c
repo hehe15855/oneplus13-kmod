@@ -393,30 +393,16 @@ static bool vpid_is_ours(pid_t nr)
 /* kill(pid, sig)：参数在用户 pt_regs 里，x0=pid x1=sig */
 static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs tmp;
-	unsigned long rptr;
-	pid_t pid;
-	int sig;
-
+	static bool once;
 	this_cpu_write(hit_kind, HIT_NONE);
 	if (!on_kill || !uid_is_app())
 		return 0;
-
-	/* x0 指向用户态 pt_regs。裸解引用是野指针风险：
-	 * 一旦参数传递方式与假设不符，r->regs[1] 就踩到未知地址。
-	 * 用 copy_from_kernel_nofault 整体拷出来，读不到就放弃。 */
-	rptr = regs->regs[0];
-	if (!rptr || copy_from_kernel_nofault(&tmp, (void *)rptr, sizeof(tmp)))
-		return 0;
-
-	pid = (pid_t)tmp.regs[0];
-	sig = (int)tmp.regs[1];
-	if (sig != 0)
-		return 0;
-	if (vpid_is_ours(pid)) {
-		this_cpu_write(hit_kind, HIT_KILL);
-		if (log_hits)
-			pr_info(DRV ": kill(%d,0) -> ESRCH", (int)pid);
+	if (!once) {
+		once = true;
+		pr_info(DRV ": killpre x0=%lx x1=%lx x2=%lx x3=%lx
+",
+			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
+			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
 	}
 	return 0;
 }
@@ -433,19 +419,17 @@ static void kill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flag
 /* tkill(tid, sig) */
 static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs tmp;
-	unsigned long rptr;
-
+	static bool once;
 	this_cpu_write(hit_kind, HIT_NONE);
 	if (!on_kill || !uid_is_app())
 		return 0;
-	rptr = regs->regs[0];
-	if (!rptr || copy_from_kernel_nofault(&tmp, (void *)rptr, sizeof(tmp)))
-		return 0;
-	if ((long)tmp.regs[1] != 0)
-		return 0;
-	if (vpid_is_ours((pid_t)tmp.regs[0]))
-		this_cpu_write(hit_kind, HIT_TKILL);
+	if (!once) {
+		once = true;
+		pr_info(DRV ": tkillpre x0=%lx x1=%lx x2=%lx
+",
+			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
+			(unsigned long)regs->regs[2]);
+	}
 	return 0;
 }
 
@@ -461,19 +445,17 @@ static void tkill_post(struct kprobe *p, struct pt_regs *regs, unsigned long fla
 /* tgkill(tgid, tid, sig)：sig 在 x2 */
 static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs tmp;
-	unsigned long rptr;
-
+	static bool once;
 	this_cpu_write(hit_kind, HIT_NONE);
 	if (!on_kill || !uid_is_app())
 		return 0;
-	rptr = regs->regs[0];
-	if (!rptr || copy_from_kernel_nofault(&tmp, (void *)rptr, sizeof(tmp)))
-		return 0;
-	if ((long)tmp.regs[2] != 0)
-		return 0;
-	if (vpid_is_ours((pid_t)tmp.regs[1]))
-		this_cpu_write(hit_kind, HIT_TGKILL);
+	if (!once) {
+		once = true;
+		pr_info(DRV ": tgkillpre x0=%lx x1=%lx x2=%lx x3=%lx
+",
+			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
+			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
+	}
 	return 0;
 }
 
@@ -489,19 +471,17 @@ static void tgkill_post(struct kprobe *p, struct pt_regs *regs, unsigned long fl
 /* sched_getattr(pid, buf, size, flags)：把 pid 改成不存在的，让内核自己回 -ESRCH */
 static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs tmp;
-	unsigned long rptr;
-
+	static bool once;
 	this_cpu_write(hit_kind, HIT_NONE);
 	if (!on_attr || !uid_is_app())
 		return 0;
-	rptr = regs->regs[0];
-	if (!rptr || copy_from_kernel_nofault(&tmp, (void *)rptr, sizeof(tmp)))
-		return 0;
-	/* 不再回写用户态参数（那是对未知地址的写）。
-	 * 只记录命中，返回值在 post 里改。 */
-	if (vpid_is_ours((pid_t)tmp.regs[0]))
-		this_cpu_write(hit_kind, HIT_ATTR);
+	if (!once) {
+		once = true;
+		pr_info(DRV ": attrpre x0=%lx x1=%lx x2=%lx
+",
+			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
+			(unsigned long)regs->regs[2]);
+	}
 	return 0;
 }
 
@@ -1986,7 +1966,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.9");
+MODULE_VERSION("6.0");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
