@@ -39,9 +39,6 @@
 #include <linux/kallsyms.h>
 #include <linux/namei.h>
 #include <linux/path.h>
-#include <linux/kretprobe.h>
-#include <net/sock.h>
-#include <net/inet_sock.h>
 
 #define DRV "mymod"
 
