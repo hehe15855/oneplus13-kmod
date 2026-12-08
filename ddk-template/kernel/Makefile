@@ -1,6 +1,6 @@
 # NOTE: kbuild 会到 M= 目录找名为 Makefile 的文件；Makefile.ddk 只是外层入口
 obj-$(CONFIG_MYMOD) += mymod.o
-mymod-y := main.o ih_thunk.o
+mymod-y := main.o
 
 CFLAGS_REMOVE_main.o += -Werror
 CFLAGS_main.o += -Wall
