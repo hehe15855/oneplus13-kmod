@@ -214,9 +214,11 @@ static int status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	if (m->count <= s->old_count || s->old_count >= m->size)
 		return 0;
 
-	start = s->old_count;
+	/* seq_file 写满一页会 flush 并重置 m->count，那时 old_count 比它大。
+	 * 这种情况说明这次写的是从头开始的内容，区间就是 [0, count)。 */
+	start = (m->count < s->old_count) ? 0 : s->old_count;
 	len = m->count - start;
-	if (len < klen || memcmp(m->buf + start, tracer_key, klen))
+	if (!len || len < klen || memcmp(m->buf + start, tracer_key, klen))
 		return 0;
 
 	/* 把冒号后面第一个非零数字到换行前全部改 0 */
@@ -254,8 +256,10 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	if (m->count <= s->old_count || s->old_count >= m->size)
 		return 0;
 
-	start = s->old_count;
+	start = (m->count < s->old_count) ? 0 : s->old_count;
 	len = m->count - start;
+	if (!len)
+		return 0;
 	/* 69A2 = 27042, 69A3 = 27043 */
 	if (!has_sus(m->buf + start, len) &&
 	    !has_token(m->buf + start, len, "69A2", 4) &&
@@ -1079,9 +1083,15 @@ static int unix_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	if (!on_adb || !uid_is_app() || !m || !m->buf)
 		return 0;
-	if (m->count <= s->old_count || s->old_count >= m->size)
+	if (s->old_count >= m->size)
 		return 0;
-	unix_post_common(m, s->old_count, m->count - s->old_count);
+	{
+		size_t st = (m->count < s->old_count) ? 0 : s->old_count;
+		size_t ln = m->count - st;
+
+		if (ln)
+			unix_post_common(m, st, ln);
+	}
 	return 0;
 }
 
@@ -1090,7 +1100,7 @@ static struct kretprobe kr_unix = {
 	.entry_handler = unix_entry,
 	.handler = unix_ret,
 	.data_size = sizeof(struct seq_state),
-	.maxactive = 64,
+	.maxactive = 128,
 };
 
 
@@ -1566,21 +1576,21 @@ static struct kretprobe kr_stat = {
 	.entry_handler = status_entry,
 	.handler = status_ret,
 	.data_size = sizeof(struct seq_state),
-	.maxactive = 64,
+	.maxactive = 128,
 };
 static struct kretprobe kr_tcp = {
 	.kp.symbol_name = "tcp4_seq_show",
 	.entry_handler = tcp_entry,
 	.handler = tcp_ret,
 	.data_size = sizeof(struct seq_state),
-	.maxactive = 64,
+	.maxactive = 128,
 };
 static struct kretprobe kr_tcp6 = {
 	.kp.symbol_name = "tcp6_seq_show",
 	.entry_handler = tcp_entry,
 	.handler = tcp_ret,
 	.data_size = sizeof(struct seq_state),
-	.maxactive = 64,
+	.maxactive = 128,
 };
 /* /proc/self/maps 里藏掉注入库：直接把 vm_file 摘掉，内核就不打印文件名。
  * 纯数据操作，不碰代码段，比改 buf 彻底。 */
@@ -1769,4 +1779,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.7");
+MODULE_VERSION("4.8");
