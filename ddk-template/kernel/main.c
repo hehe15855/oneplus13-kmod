@@ -1276,8 +1276,20 @@ static int hidepro_init(void)
 static void hidepro_exit(void)
 {
 	if (proc_inode_bak && proc_fops_bak) {
-		proc_inode_bak->i_fop = proc_fops_bak;
-		if (log_hits) pr_info(DRV ": /proc fops restored\n");
+		/* 只有当前还挂着我们那份才还原。
+		 *
+		 * 别人（别的 LKM）也可能来换 /proc 的 i_fop。如果它在我们之后又换了一次，
+		 * 那 i_fop 已经指向它，此时无条件还原会把对方的覆盖掉；更要命的是
+		 * proc_fops_own 在模块内存里，模块一卸载就成野指针 —— 谁还指着它谁崩。
+		 *
+		 * 所以先比一眼：还是我们的，才换回去；不是了，就不碰。
+		 */
+		if (proc_inode_bak->i_fop == &proc_fops_own) {
+			proc_inode_bak->i_fop = proc_fops_bak;
+			if (log_hits) pr_info(DRV ": /proc fops restored\n");
+		} else if (log_hits) {
+			pr_info(DRV ": /proc fops already replaced by others, skip restore\n");
+		}
 	}
 	proc_inode_bak = NULL;
 	proc_fops_bak = NULL;
