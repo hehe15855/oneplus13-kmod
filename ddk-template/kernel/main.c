@@ -1372,7 +1372,6 @@ static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_han
 static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
-static struct kobject *mymod_parent_backup;
 
 /* LinYu 式：先探后装。
  * 探不到符号就不注册 —— 一个装不上的入口留在体系里只会增加不确定行为。
@@ -1478,9 +1477,15 @@ static int __init mymod_init(void)
 		pr_info(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
 
-	/* 从 sysfs 摘掉 /sys/module/mymod（与 fgetpriority 同做法） */
-	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
-	kobject_del(&THIS_MODULE->mkobj.kobj);
+	/* 不碰 sysfs 的 kobject。
+	 *
+	 * 原来这里用 kobject_del 摘 /sys/module/mymod，exit 时再 kobject_add 回去，
+	 * 会被 sysfs 撞见 parameters/sections 组状态不一致，刷出
+	 *   "sysfs group 'parameters' not found for kobject 'mymod'"
+	 * 与 fgetpriority 当年那条 WARNING 同款；panic_on_oops=1 下 WARN 升级即重启。
+	 *
+	 * /sys/module 和 /proc/modules 现在都交给 SUSFS：load.sh 往
+	 * /proc/susfs_hide_modules 里 "add mymod"，它的 hide_modules 同时处理两处。 */
 
 
 	return 0;
@@ -1490,8 +1495,7 @@ static void __exit mymod_exit(void)
 {
 
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
-	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
-		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
+	/* 没有 kobject_del 过，也就不需要 add 回来 */
 	/* 先把 inline hook 还原：漏一个，模块卸载后那条补丁就跳进已释放内存 */
 	ihook_exit();
 
@@ -1511,4 +1515,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("2.6-ddk-susfs");
+MODULE_VERSION("3.3-ddk-susfs-hide");
