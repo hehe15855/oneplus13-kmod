@@ -61,6 +61,7 @@ static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 
 static const char *const sus_tokens[] = {
 	"frida", "gum-js", "gum_j", "gumjs", "xposed", "lspd", "riru", "magisk", "zygisk",
+	"fs17", "linject",
 };
 
 struct saved_ctx {
@@ -1036,7 +1037,30 @@ static int ihook_init(void)
 		ok++;
 	if (!ih_install(&ih_attr,   &ih_attr_ptr,   "__arm64_sys_sched_getattr", (void *)ih_attr_thunk))
 		ok++;
-	if (log_hits) pr_info(DRV ": ihook %d/4 installed\n", ok);
+
+	/* filldir64 · /proc 目录项过滤。
+	 *
+	 * 先校验地址落在内核代码段：kallsyms 里除了 VFS 那个 filldir64，
+	 * 还有 tango32 模块里的同名符号。symbol_name 查名理论上优先
+	 * 返回内核那个，但不能把这当假设 —— 挂错了会直接弄坏目录遍历。
+	 */
+	if (on_hide_proc) {
+		unsigned long pa = kp_lookup("filldir64");
+
+		if (pa && pa >= 0xffffff8000000000UL) {
+			if (!ih_install(&ih_fill_h, &ih_filldir_ptr, "filldir64", (void *)ih_filldir_thunk)) {
+				ok++;
+				if (log_hits) pr_info(DRV ": filldir64 hooked at %lx\n", pa);
+			} else {
+				on_hide_proc = false;
+				if (log_hits) pr_info(DRV ": filldir64 install failed, hidden=0\n");
+			}
+		} else {
+			on_hide_proc = false;
+			if (log_hits) pr_info(DRV ": filldir64 addr %lx rejected, hidden=0\n", pa);
+		}
+	}
+	if (log_hits) pr_info(DRV ": ihook %d/5 installed (hide_proc=%d)\n", ok, on_hide_proc ? 1 : 0);
 	return ok;
 }
 
@@ -1157,7 +1181,7 @@ static struct kprobe kp_unix = { .symbol_name = "unix_seq_show",
 				 .post_handler = unix_post };
 
 
-static bool on_hide_proc;
+static bool on_hide_proc = true;
 module_param(on_hide_proc, bool, 0644);
 
 /* ---------- 10. 访问通道（学 LinYu 的 supercall，但不建 /dev 节点） ---------- */
@@ -1529,4 +1553,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("3.9");
+MODULE_VERSION("4.0");
