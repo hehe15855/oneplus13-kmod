@@ -39,12 +39,13 @@
 #include <linux/kallsyms.h>
 #include <linux/namei.h>
 #include <linux/path.h>
+#include <linux/kretprobe.h>
+#include <net/sock.h>
+#include <net/inet_sock.h>
 
 #define DRV "mymod"
 
 static bool on_maps = true;
-static bool on_comm = true;
-module_param(on_comm, bool, 0644);
 static bool on_status = true;
 module_param(on_status, bool, 0644);
 static bool on_tcp = true;
@@ -64,6 +65,15 @@ static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 static const char *const sus_tokens[] = {
 	"frida", "gum-js", "gum_j", "gumjs", "xposed", "lspd", "riru", "magisk", "zygisk",
 	"linject",
+};
+
+/* kretprobe 用的状态：entry 存 m 和旧 count，ret 用差值拿到「这次写了什么」。
+ * 每条调用一份（ri->data），不进全局，天然线程安全。
+ */
+struct seq_state {
+	struct seq_file *m;
+	size_t old_count;
+	bool hit;
 };
 
 struct saved_ctx {
@@ -99,76 +109,6 @@ static inline bool uid_is_app(void)
  * 检测软件会并发读这三个文件，共用一个 per-CPU 变量必然互相覆盖。
  */
 enum { SPAN_COMM, SPAN_STATUS, SPAN_TCP, SPAN_UNIX, SPAN_NR };
-
-struct span_ctx {
-	size_t count;
-	unsigned long stamp;
-	unsigned int fail;	/* 连续失配次数；超阈值即自动关掉该入口 */
-};
-static DEFINE_PER_CPU(struct span_ctx, spans[SPAN_NR]);
-
-static inline void span_begin(int k, struct seq_file *m, bool enabled)
-{
-	struct span_ctx *p = &this_cpu_ptr(spans)[k];
-
-	p->count = (enabled && m) ? m->count : 0;
-	p->stamp = jiffies;
-}
-
-/* 区间是否可信：同 tick、不回退、不越界。任一条不满足就放弃改写。 */
-#define SPAN_FAIL_LIMIT 200
-
-/* 槽位到开关的映射：自动降级时按这张表把对应能力关掉。 */
-static bool *span_switch(int k)
-{
-	switch (k) {
-	case SPAN_COMM:   return &on_comm;
-	case SPAN_STATUS: return &on_status;
-	case SPAN_TCP:    return &on_tcp;
-	case SPAN_UNIX:   return &on_adb;
-	}
-	return NULL;
-}
-
-static inline bool span_ok(int k, struct seq_file *m, size_t *start, size_t *len)
-{
-	struct span_ctx *p = &this_cpu_ptr(spans)[k];
-
-	bool ok = true;
-
-	if (!m || !m->buf || !m->size) {
-		ok = false;
-	} else if (time_after(jiffies, p->stamp + 1)) {
-		ok = false;
-	} else if (p->count > m->count) {
-		ok = false;
-	} else if (p->count >= m->size) {
-		ok = false;
-	} else {
-		*start = p->count;
-		*len = m->count - p->count;
-		if (*len == 0 || *len > m->size - *start)
-			ok = false;
-	}
-
-	if (!ok) {
-		/* 同一入口连续失配，说明当前负载下拿不到可信区间。
-		 * 与其冒险写一次越界，不如直接关掉这一项 —— 少藏一层不会崩机。 */
-		if (++p->fail > SPAN_FAIL_LIMIT) {
-			bool *sw = span_switch(k);
-
-			if (sw && *sw) {
-				*sw = false;
-				if (log_hits)
-					pr_info(DRV ": span %d auto-disabled after %u rejects\n",
-						k, p->fail);
-			}
-		}
-		return false;
-	}
-	p->fail = 0;
-	return true;
-}
 
 static bool has_sus(const char *s, size_t len)
 {
@@ -254,116 +194,91 @@ static void __maybe_unused maps_post(struct kprobe *p, struct pt_regs *regs, uns
 }
 
 /* ---------- 2. comm ---------- */
-static int comm_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	span_begin(SPAN_COMM, m, on_comm);
-	return 0;
-}
-
-static void comm_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	struct saved_ctx *s = this_cpu_ptr(&ctx);
-	size_t start, len, i;
-
-	if (!on_comm || !uid_is_app())
-		return;
-	if (!span_ok(SPAN_COMM, m, &start, &len)) {
-		if (log_hits)
-			pr_info(DRV ": comm span rejected (stale or oob)\n");
-		return;
-	}
-	if (!has_sus(m->buf + start, len))
-		return;
-	/* 整段换成 kworker，长度保持不变 */
-	for (i = 0; i < len; i++) {
-		char c = m->buf[start + i];
-		if (c == '\n')
-			break;
-		m->buf[start + i] = (i < 7) ? "kworker"[i] : '0';
-	}
-	atomic64_inc(&n_comm);
-}
-
 /* ---------- 3. status: TracerPid ---------- */
 static const char *const tracer_key = "TracerPid:";
 
-static int status_pre(struct kprobe *p, struct pt_regs *regs)
+static int status_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	span_begin(SPAN_STATUS, m, on_status);
+	struct seq_state *s = (struct seq_state *)ri->data;
+
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
 	return 0;
 }
 
-static void status_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+static int status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	struct saved_ctx *s = this_cpu_ptr(&ctx);
+	struct seq_state *s = (struct seq_state *)ri->data;
+	struct seq_file *m = s->m;
 	size_t start, len, i, klen = strlen(tracer_key);
 
-	if (!on_status || !uid_is_app())
-		return;
-	if (!span_ok(SPAN_STATUS, m, &start, &len))
-		return;
+	if (!on_status || !uid_is_app() || !m || !m->buf)
+		return 0;
+	if (m->count <= s->old_count || s->old_count >= m->size)
+		return 0;
+
+	start = s->old_count;
+	len = m->count - start;
 	if (len < klen || memcmp(m->buf + start, tracer_key, klen))
-		return;
+		return 0;
+
 	/* 把冒号后面第一个非零数字到换行前全部改 0 */
 	for (i = klen; i < len; i++) {
 		char c = m->buf[start + i];
-		if (c == '\n')
+		if (c == '
+')
 			break;
 		if (c >= '0' && c <= '9')
 			m->buf[start + i] = '0';
 	}
 	atomic64_inc(&n_stat);
-}
-
-/* ---------- 4. tcp: 吞掉 27042/27043 ---------- */
-static int tcp_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	span_begin(SPAN_TCP, m, on_tcp);
-	if (log_hits)
-		pr_info(DRV ": tcp_pre m=%px count=%zu", m, m ? (size_t)m->count : 0);
 	return 0;
 }
 
-static void tcp_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	struct saved_ctx *s = this_cpu_ptr(&ctx);
-	size_t start, len;
 
-	if (log_hits)
-		pr_info(DRV ": tcp_post ENTER on_tcp=%d m=%px buf=%px pre_count=%zu now=%zu uid=%u app=%d",
-			on_tcp ? 1 : 0, m, m ? m->buf : NULL, this_cpu_ptr(spans)[SPAN_TCP].count,
-			m ? (size_t)m->count : 0,
-			(unsigned int)from_kuid_munged(current_user_ns(), current_uid()),
-			uid_is_app() ? 1 : 0);
-	if (!on_tcp || !uid_is_app())
-		return;
-	if (!span_ok(SPAN_TCP, m, &start, &len)) {
-		if (log_hits)
-			pr_info(DRV ": tcp span rejected (stale or oob)\n");
-		return;
-	}
+/* ---------- 4. tcp: 吞掉 27042/27043 ---------- */
+static int tcp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
+	return 0;
+}
+
+/* 函数已返回：m->count 里已经写进这次那一行，从末尾往回找行首截掉 */
+static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+	struct seq_file *m = s->m;
+	size_t start, len, e;
+
+	if (!on_tcp || !uid_is_app() || !m || !m->buf)
+		return 0;
+	if (m->count <= s->old_count || s->old_count >= m->size)
+		return 0;
+
+	start = s->old_count;
+	len = m->count - start;
 	/* 69A2 = 27042, 69A3 = 27043 */
-	if (log_hits)
-		pr_info(DRV ": tcp hit uid_app=%d start=%zu count=%zu len=%zu",
-			uid_is_app() ? 1 : 0, start, (size_t)m->count, len);
 	if (!has_sus(m->buf + start, len) &&
 	    !has_token(m->buf + start, len, "69A2", 4) &&
 	    !has_token(m->buf + start, len, "69A3", 4))
-		return;
-	/* 整行回退：只回退 count，再抹掉这一个字节，不再碰整段（越界风险） */
+		return 0;
+
+	/* 往后找行尾，把这一整行切掉 */
+	e = start;
+	while (e < m->count && m->buf[e] != '
+')
+		e++;
+	if (e < m->count)
+		e++;			/* 连换行一起切 */
 	m->count = start;
-	if (m->buf && start < m->size)
-		m->buf[start] = 0;
-	if (log_hits)
-		pr_info(DRV ": tcp HIDDEN line, count now %zu", (size_t)m->count);
+	(void)e;
 	atomic64_inc(&n_tcp);
+	return 0;
 }
+
 
 /* ---------- 5. 探活层 ---------- */
 /*
@@ -1141,35 +1056,47 @@ static bool sym_already_hooked(void *addr)
  * adbd 的 socket（抽象名 @adb，或文件 socket /dev/socket/adbd）。
  * 属性那条路（init.svc.adbd / ro.debuggable）在内核碰不到，那是 userspace。
  */
-static int unix_pre(struct kprobe *p, struct pt_regs *regs)
+static int unix_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
+	struct seq_state *s = (struct seq_state *)ri->data;
 
-	span_begin(SPAN_UNIX, m, on_adb);
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
 	return 0;
 }
 
-static void unix_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+static int unix_post_common(struct seq_file *m, size_t start, size_t len)
 {
-	struct seq_file *m = (struct seq_file *)regs->regs[0];
-	size_t start, len;
-
-	if (!on_adb || !uid_is_app())
-		return;
-	if (!span_ok(SPAN_UNIX, m, &start, &len))
-		return;
 	if (!has_token(m->buf + start, len, "@adb", 4) &&
 	    !has_token(m->buf + start, len, "adbd", 4))
-		return;
+		return 0;
 	m->count = start;
-	if (start < m->size)
+	if (m->buf && start < m->size)
 		m->buf[start] = 0;
 	atomic64_inc(&n_adb);
+	return 1;
 }
 
-static struct kprobe kp_unix = { .symbol_name = "unix_seq_show",
-				 .pre_handler = unix_pre,
-				 .post_handler = unix_post };
+static int unix_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+	struct seq_file *m = s->m;
+
+	if (!on_adb || !uid_is_app() || !m || !m->buf)
+		return 0;
+	if (m->count <= s->old_count || s->old_count >= m->size)
+		return 0;
+	unix_post_common(m, s->old_count, m->count - s->old_count);
+	return 0;
+}
+
+static struct kretprobe kr_unix = {
+	.kp.symbol_name = "unix_seq_show",
+	.entry_handler = unix_entry,
+	.handler = unix_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 64,
+};
 
 
 static bool on_hide_proc = true;
@@ -1486,7 +1413,7 @@ static long m_status(unsigned long uarg)
 
 	memset(&st, 0, sizeof(st));
 	st.ver = 2;
-	st.flags = (on_maps ? 1u : 0u) | (on_comm ? 2u : 0u) |
+	st.flags = (on_maps ? 1u : 0u) |
 		   (on_status ? 4u : 0u) | (on_tcp ? 8u : 0u) |
 		   (on_kill ? 16u : 0u) | (on_attr ? 32u : 0u) |
 		   (on_adb ? 128u : 0u) |
@@ -1521,7 +1448,6 @@ static long m_switch(unsigned long arg)
 
 	switch (field) {
 	case 0: on_maps = v; break;
-	case 1: on_comm = v; break;
 	case 2: on_status = v; break;
 	case 3: on_tcp = v; break;
 	case 4: on_kill = v; break;
@@ -1640,10 +1566,34 @@ __asm__(
 );
 
 /* ---------- 注册 ---------- */
-static struct kprobe kp_comm = { .symbol_name = "proc_task_name", .pre_handler = comm_pre, .post_handler = comm_post };
-static struct kprobe kp_stat = { .symbol_name = "proc_pid_status", .pre_handler = status_pre, .post_handler = status_post };
-static struct kprobe kp_tcp  = { .symbol_name = "tcp4_seq_show", .pre_handler = tcp_pre, .post_handler = tcp_post };
-static struct kprobe kp_tcp6 = { .symbol_name = "tcp6_seq_show", .pre_handler = tcp_pre, .post_handler = tcp_post };
+static struct kretprobe kr_stat = {
+	.kp.symbol_name = "proc_pid_status",
+	.entry_handler = status_entry,
+	.handler = status_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 64,
+};
+static struct kretprobe kr_tcp = {
+	.kp.symbol_name = "tcp4_seq_show",
+	.entry_handler = tcp_entry,
+	.handler = tcp_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 64,
+};
+static struct kretprobe kr_tcp6 = {
+	.kp.symbol_name = "tcp6_seq_show",
+	.entry_handler = tcp_entry,
+	.handler = tcp_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 64,
+};
+/* /proc/self/maps 里藏掉注入库：直接把 vm_file 摘掉，内核就不打印文件名。
+ * 纯数据操作，不碰代码段，比改 buf 彻底。 */
+static struct kprobe kp_maps = {
+	.symbol_name = "show_map_vma",
+	.pre_handler = maps_pre,
+	.post_handler = maps_post,
+};
 static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
 static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
 static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
@@ -1666,18 +1616,28 @@ static int arm(struct kprobe *kp)
 	return register_kprobe(kp);
 }
 
+static int arm_ret(struct kretprobe *kr)
+{
+	if (!kr->kp.symbol_name || !sym_present(kr->kp.symbol_name))
+		return -ENOENT;
+	return register_kretprobe(kr);
+}
+
 /* LinYu 式：失败即回滚。返回错误前先把已装的全部收回，不留半个模块。 */
 static void disarm_all(void)
 {
 	struct kprobe *all[] = {
-		&kp_comm, &kp_stat, &kp_tcp, &kp_tcp6, &kp_unix,
-		&kp_kill, &kp_tkill, &kp_tgkill, &kp_attr,
+		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr,
 	};
+	struct kretprobe *rets[] = { &kr_stat, &kr_tcp, &kr_tcp6, &kr_unix };
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(all); i++)
 		if (all[i]->addr)
 			unregister_kprobe(all[i]);
+	for (i = 0; i < ARRAY_SIZE(rets); i++)
+		if (rets[i]->kp.addr)
+			unregister_kretprobe(rets[i]);
 }
 
 static int __init mymod_init(void)
@@ -1739,23 +1699,24 @@ static int __init mymod_init(void)
 	 * 挂载 debugfs 后 /sys/kernel/debug/kprobes/list 里一条条列得清清楚楚。
 	 * 现在开关为 false 就一个都不注册，列表是空的。
 	 */
-	if (on_comm && arm(&kp_comm)) {
-		soft_fail++;
-		on_comm = false;
-	}
-	if (on_status && arm(&kp_stat)) {
+	if (on_status && arm_ret(&kr_stat)) {
 		soft_fail++;
 		on_status = false;
 	}
-	if (on_tcp && arm(&kp_tcp)) {
+	if (on_tcp && arm_ret(&kr_tcp)) {
 		soft_fail++;
 		on_tcp = false;
 	}
-	if (on_tcp && arm(&kp_tcp6))
+	if (on_tcp && arm_ret(&kr_tcp6))
 		soft_fail++;
-	if (on_adb && arm(&kp_unix)) {
+	if (on_adb && arm_ret(&kr_unix)) {
 		soft_fail++;
 		on_adb = false;
+	}
+	/* maps 层：App 读自己的 /proc/self/maps 会看到注入库，这层把它抹掉 */
+	if (on_maps && arm(&kp_maps)) {
+		soft_fail++;
+		on_maps = false;
 	}
 
 	if (log_hits)
@@ -1813,4 +1774,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.6");
+MODULE_VERSION("4.7");
