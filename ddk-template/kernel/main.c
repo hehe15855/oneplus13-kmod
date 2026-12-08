@@ -481,6 +481,35 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 	return 0;
 }
 
+/* security_task_kill(struct task_struct *p, struct kernel_siginfo *info,
+ *                    int sig, const struct cred *cred)
+ * ARM64: x0=p, x1=info, x2=sig, x3=cred
+ *
+ * LSM 的 task_kill 入口。kill/tkill/tgkill/pidfd_send_signal 都从这里过。
+ * 第一个参数是内核 task_struct，不碰用户内存、不查 pid 表、不拿锁。
+ */
+static int tk_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct task_struct *t = (struct task_struct *)regs->regs[0];
+	int sig = (int)regs->regs[2];
+
+	this_cpu_write(hit_kind, HIT_NONE);
+	if (!on_kill || sig != 0 || !t || !uid_is_app())
+		return 0;
+	if (protect_comm && comm_in_list(t->comm, protect_comm))
+		this_cpu_write(hit_kind, HIT_KILL);
+	return 0;
+}
+
+static void tk_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	if (this_cpu_read(hit_kind) != HIT_KILL)
+		return;
+	regs->regs[0] = (unsigned long)(-ESRCH);
+	this_cpu_write(hit_kind, HIT_NONE);
+	atomic64_inc(&n_kill);
+}
+
 static void attr_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
 	if (this_cpu_read(hit_kind) != HIT_ATTR)
@@ -1758,11 +1787,12 @@ static struct kprobe kp_maps = {
 	.pre_handler = maps_pre,
 	.post_handler = maps_post,
 };
-static int kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err;
+static int kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err, kp_tk_err;
 static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
 static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
 static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
 static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
+static struct kprobe kp_tk     = { .symbol_name = "security_task_kill", .pre_handler = tk_pre, .post_handler = tk_post };
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 
@@ -1837,6 +1867,8 @@ static int __init mymod_init(void)
 				crit_fail++;
 			if ((kp_attr_err = arm(&kp_attr)))
 				crit_fail++;
+			if ((kp_tk_err = arm(&kp_tk)))
+				crit_fail++;
 		}
 	} else {
 		if ((kp_kill_err = arm(&kp_kill)))
@@ -1846,6 +1878,8 @@ static int __init mymod_init(void)
 		if ((kp_tgkill_err = arm(&kp_tgkill)))
 			crit_fail++;
 		if ((kp_attr_err = arm(&kp_attr)))
+			crit_fail++;
+		if ((kp_tk_err = arm(&kp_tk)))
 			crit_fail++;
 	}
 
@@ -1922,9 +1956,9 @@ static int __init mymod_init(void)
 	 * 不新增任何 /proc 或 /sys 节点。 */
 	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
-	pr_info("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
+	pr_info("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d kp_tk=%d on_kill=%d on_attr=%d protect=%s\n",
 		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
-		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err,
+		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err, kp_tk_err,
 		(int)on_kill, (int)on_attr,
 		protect_comm ? protect_comm : "-");
 
@@ -1962,7 +1996,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.0");
+MODULE_VERSION("6.1");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
