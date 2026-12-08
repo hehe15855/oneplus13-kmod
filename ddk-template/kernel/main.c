@@ -1066,7 +1066,10 @@ static int unix_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 static int unix_post_common(struct seq_file *m, size_t start, size_t len)
 {
-	if (!has_token(m->buf + start, len, "@adb", 4) &&
+	/* has_sus 那张表里本来就有 frida / gum-js，用它顺手盖住
+	 * @/frida-zymbiote-* 这类抽象 namespace，不新增任何字符串。 */
+	if (!has_sus(m->buf + start, len) &&
+	    !has_token(m->buf + start, len, "@adb", 4) &&
 	    !has_token(m->buf + start, len, "adbd", 4))
 		return 0;
 	m->count = start;
@@ -1779,4 +1782,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.8");
+MODULE_VERSION("4.9");
