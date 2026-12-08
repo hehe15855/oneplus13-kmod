@@ -620,11 +620,14 @@ void *ih_kill_ptr   __attribute__((used));
 void *ih_tkill_ptr  __attribute__((used));
 void *ih_tgkill_ptr __attribute__((used));
 void *ih_attr_ptr   __attribute__((used));
+void *ih_abort_ptr  __attribute__((used));
 
 long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
 long ih_tgkill_handler(const struct pt_regs *regs);
 long ih_attr_handler(const struct pt_regs *regs);
+long ih_abort_handler(const struct pt_regs *regs);
+extern void ih_abort_thunk(void);
 
 /*
  * 用 kallsyms_on_each_symbol（导出）遍历符号表取地址。
@@ -932,6 +935,9 @@ long ih_attr_handler(const struct pt_regs *regs)
 }
 
 static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr;
+
+/* 影子页：UXN 双页，保护用户态代码页不被读内存抓到 */
+#include "shadow_uxn.c"
 static struct ihook ih_prctl_h, ih_fill_h;
 
 /* filldir 的槽位与 thunk 定义在文件末尾的 asm 块旁边，但 ihook_init 要先用到，
@@ -1383,6 +1389,7 @@ static void hidepro_exit(void)
 #define MC_STATUS   1
 #define MC_SWITCH   2
 #define MC_HIDEPID  3
+#define MC_SHADOW   4   /* 影子页：arg3 = 目标进程的 VA */
 
 struct mymod_status {
 	u32 ver;
@@ -1477,12 +1484,21 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 		return 0;
 	if ((int)r->regs[0] != MYMOD_MAGIC)
 		return 0;
-	/* 只有 root/system 能走这条通道；app 调了直接当非法参数打发，
+	cmd = (int)r->regs[1];
+	arg3 = (unsigned long)r->regs[2];
+
+	/* 影子页：只保护调用者自己的页，不碰任何全局状态，
+	 * 所以这一条对 App 开放（App 才能给自己上影子页）。 */
+	if (cmd == MC_SHADOW) {
+		if (!arg3 || (arg3 & 0xFFF))
+			return -EINVAL;
+		return shadow_arm_at(arg3);
+	}
+
+	/* 其余命令只有 root/system 能走；app 调了直接当非法参数打发，
 	 * 否则任何应用都能 MC_SWITCH 把隐藏关掉 */
 	if (uid_is_app())
 		return -EPERM;
-	cmd = (int)r->regs[1];
-	arg3 = (unsigned long)r->regs[2];
 
 	switch (cmd) {
 	case MC_STATUS:
@@ -1749,11 +1765,26 @@ static int __init mymod_init(void)
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 
+	/* 抹掉 tainted_mask 里的 TAINT_UNSIGNED_MODULE（bit 9）。
+	 * 加载未签名模块会置这一位，而 /proc/sys/kernel/tainted 是 0644，
+	 * 任何 App 都能读——4608 这个数直接等于"内核被改过"。
+	 * 只清我们自己的那一位，不动 TAINT_TEST 等系统原有的。 */
+	{
+		unsigned int *tm = (unsigned int *)my_lookup_name("tainted_mask");
+
+		if (tm) {
+			*tm &= ~(1u << 9);
+			pr_info(DRV ": tainted cleared, now=%u
+", *tm);
+		}
+	}
+
 	return 0;
 }
 
 static void __exit mymod_exit(void)
 {
+	shadow_disarm();
 
 	/* 按备份的父节点加回去，让内核的 teardown 能正常走完 */
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
@@ -1782,4 +1813,4 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("4.9");
+MODULE_VERSION("5.0");
