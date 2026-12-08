@@ -38,6 +38,8 @@
 #include <linux/moduleloader.h>
 #include <linux/kallsyms.h>
 #include <linux/namei.h>
+#include <linux/socket.h>
+#include <linux/uaccess.h>
 #include <linux/path.h>
 
 #define DRV "mymod"
@@ -56,6 +58,10 @@ module_param(on_adb, bool, 0644);
 
 static bool log_hits;
 module_param(log_hits, bool, 0644);
+
+/* connect 拦截：挡端口探测 */
+static bool on_connect = true;
+module_param(on_connect, bool, 0644);
 
 static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 
@@ -311,7 +317,7 @@ static bool on_attr;
 module_param(on_attr, bool, 0644);
 module_param(on_maps, bool, 0644);
 
-static atomic64_t n_kill, n_attr;
+static atomic64_t n_kill, n_attr, n_connect;
 
 enum { HIT_NONE = 0, HIT_KILL, HIT_TKILL, HIT_TGKILL, HIT_ATTR };
 static DEFINE_PER_CPU(unsigned int, hit_kind);
@@ -530,6 +536,7 @@ __asm__(
 	 * 必须在这里用宏生成 —— ih_thunk.S 没进 Makefile（mymod-y 只有 main.o），
 	 * 靠它的话 ih_abort_thunk 就是未定义符号，insmod 直接 ENOENT。 */
 	IH_THUNK(abort, 7)
+	IH_THUNK(connect, 8)
 );
 
 /* ---------- 7. inline hook：文本补丁 ---------- */
@@ -645,13 +652,16 @@ void *ih_tkill_ptr  __attribute__((used));
 void *ih_tgkill_ptr __attribute__((used));
 void *ih_attr_ptr   __attribute__((used));
 void *ih_abort_ptr  __attribute__((used));
+void *ih_connect_ptr __attribute__((used));
 
 long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
 long ih_tgkill_handler(const struct pt_regs *regs);
 long ih_attr_handler(const struct pt_regs *regs);
 long ih_abort_handler(const struct pt_regs *regs);
+long ih_connect_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
+extern void ih_connect_thunk(void);
 
 /* 影子页入口：定义在文件末尾，这里先声明 */
 static int shadow_arm_at(unsigned long va);
@@ -933,6 +943,49 @@ static void ih_remove(struct ihook *h)
  * inline hook 在 syscall 入口触发，current 就是发起调用的进程，所以
  * uid_is_app() 判的是调用方；参数在 pt_regs->regs[] 里，位置同 kprobe 版。
  */
+/* ---------- connect：挡端口探测 ---------- */
+/*
+ * 为什么需要这一层：frida-server 在 27042 监听时，检测软件根本不用读
+ * /proc/net/tcp —— 它直接 connect(127.0.0.1, 27042)，连上就说明有 frida。
+ * 前面所有 /proc 层的隐藏对这一招完全无效（实测：中国移动就是这样判定
+ * 并主动崩溃的，fault addr 0x97c 每次都一样）。
+ *
+ * 这里在 syscall 入口判断目标端口，命中就返回 -ECONNREFUSED ——
+ * 对调用方等价于「这个端口没有服务在听」，跟没装 frida 时一模一样。
+ * 只拦 app（uid >= uid_min），root 自己连不受影响。
+ */
+long ih_connect_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	unsigned short hdr[2];		/* sa_family + sin_port 原始字节 */
+	void __user *uaddr;
+	int addrlen;
+	unsigned short family, port;
+
+	if (!on_connect || !r || !uid_is_app())
+		return 0;
+
+	uaddr   = (void __user *)r->regs[1];
+	addrlen = (int)r->regs[2];
+	if (!uaddr || addrlen < 4)
+		return 0;
+
+	/* 只读前 4 字节：AF_INET 与 AF_INET6 的 family/port 位置相同 */
+	if (copy_from_user(hdr, uaddr, sizeof(hdr)))
+		return 0;
+
+	family = hdr[0];
+	if (family != AF_INET && family != AF_INET6)
+		return 0;
+
+	port = ntohs(hdr[1]);
+	if (port == 27042 || port == 27043) {
+		atomic64_inc(&n_connect);
+		return -ECONNREFUSED;
+	}
+	return 0;
+}
+
 long ih_kill_handler(const struct pt_regs *regs)
 {
 	struct pt_regs *r = (struct pt_regs *)regs;
@@ -987,7 +1040,7 @@ long ih_attr_handler(const struct pt_regs *regs)
 	return -ESRCH;
 }
 
-static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr;
+static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr, ih_connect;
 
 /* 影子页：UXN 双页，保护用户态代码页不被读内存抓到 */
 /* 影子页代码已内联到本文件末尾（见 SHADOW PAGE 段） */
@@ -1018,6 +1071,11 @@ static int ihook_init(void)
 		ok++;
 	if (!ih_install(&ih_attr,   &ih_attr_ptr,   "__arm64_sys_sched_getattr", (void *)ih_attr_thunk))
 		ok++;
+	/* connect 是额外的一层，不计入 4/4 的判断 —— 装不上不该让整个
+	 * 探活层退回 kprobe。失败只是少一层防护，记日志即可。 */
+	if (ih_install(&ih_connect, &ih_connect_ptr, "__arm64_sys_connect", (void *)ih_connect_thunk)) {
+		if (log_hits) pr_info(DRV ": connect hook unavailable, port probe stays open\n");
+	}
 
 	/* filldir64 · /proc 目录项过滤。
 	 *
@@ -1068,6 +1126,7 @@ static int ihook_exit(void)
 		}
 	}
 	return bad;
+	ih_remove(&ih_connect);
 }
 
 /* ---------- 8. 从 /proc/modules 与 /proc/kallsyms 里抹掉自己 ---------- */
@@ -1865,7 +1924,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.3");
+MODULE_VERSION("5.4");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
