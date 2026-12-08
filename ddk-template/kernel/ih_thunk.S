@@ -16,6 +16,8 @@
     .global ih_tgkill_thunk
     .type   ih_tgkill_thunk, %function
     .global ih_attr_thunk
+    .type   ih_abort_thunk, %function
+    .global ih_abort_thunk
     .type   ih_attr_thunk, %function
 
     .macro IH_THUNK name, handler, tramp_global
@@ -36,6 +38,7 @@
     IH_THUNK ih_tkill_thunk,  ih_tkill_handler,  ih_tkill_ptr
     IH_THUNK ih_tgkill_thunk, ih_tgkill_handler, ih_tgkill_ptr
     IH_THUNK ih_attr_thunk,   ih_attr_handler,   ih_attr_ptr
+    IH_THUNK ih_abort_thunk,  ih_abort_handler,  ih_abort_ptr
 
     .section .rodata, "a"
     .global ih_ops
