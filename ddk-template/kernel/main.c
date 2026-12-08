@@ -70,6 +70,32 @@ static const char *const sus_tokens[] = {
 	"linject",
 };
 
+/* 保护名单：进程名精确匹配（逗号分隔）。
+ * 为什么需要：frida server 为了躲检测会改名（现在叫 fs18），
+ * sus_tokens 里的特征串一个都不命中，vpid_is_ours() 就认为"不是自己人"，
+ * kill 探活直接放行 —— 改名躲了检测方，也躲了自己的模块。
+ * 解法：把实际用的名字显式列进来，由 load.sh 从 config 传入。 */
+static char *protect_comm = "fs18";
+module_param(protect_comm, charp, 0644);
+
+static bool comm_in_list(const char *comm, const char *list)
+{
+	const char *p = list;
+	size_t cl;
+
+	if (!comm || !list || !*list)
+		return false;
+	cl = strlen(comm);
+	while (p && *p) {
+		const char *e = strchr(p, ',');
+		size_t len = e ? (size_t)(e - p) : strlen(p);
+		if (len == cl && !memcmp(p, comm, cl))
+			return true;
+		p = e ? e + 1 : NULL;
+	}
+	return false;
+}
+
 /* kretprobe 用的状态：entry 存 m 和旧 count，ret 用差值拿到「这次写了什么」。
  * 每条调用一份（ri->data），不进全局，天然线程安全。
  */
@@ -357,7 +383,7 @@ static bool vpid_is_ours(pid_t nr)
 	t = pid_task(p, PIDTYPE_PID);
 	if (t) {
 		read_comm(t, comm);
-		hit = has_sus(comm, strlen(comm));
+		hit = has_sus(comm, strlen(comm)) || comm_in_list(comm, protect_comm);
 	}
 	rcu_read_unlock();
 	put_pid(p);
@@ -1891,6 +1917,14 @@ static int __init mymod_init(void)
 		}
 	}
 
+	/* 一行状态，落 dmesg 由 load.sh 抓进模块目录的 status.log。
+	 * 不新增任何 /proc 或 /sys 节点。 */
+	pr_info("mymod status: ihook=%d kill=%d tkill=%d tgkill=%d attr=%d connect=%d on_kill=%d on_attr=%d protect=%s\n",
+		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
+		ih_kill.installed, ih_tkill.installed, ih_tgkill.installed,
+		ih_attr.installed, ih_connect.installed, (int)on_kill, (int)on_attr,
+		protect_comm ? protect_comm : "-");
+
 	return 0;
 }
 
@@ -1925,7 +1959,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.6");
+MODULE_VERSION("5.7");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
