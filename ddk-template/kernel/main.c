@@ -1757,6 +1757,7 @@ static struct kprobe kp_maps = {
 	.pre_handler = maps_pre,
 	.post_handler = maps_post,
 };
+static int kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err;
 static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
 static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
 static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
@@ -1774,15 +1775,14 @@ static bool sym_present(const char *name)
 
 static int arm(struct kprobe *kp)
 {
-	if (!kp->symbol_name || !sym_present(kp->symbol_name))
-		return -ENOENT;
+	/* 不预检符号：register_kprobe 自己会检查，且它返回的 errno 才是真话。
+	 * 之前用 kp_lookup 预检 —— 那本身也是靠 register_kprobe 探的，
+	 * 探不到就把 -ENOENT 吞掉，真正的失败原因永远看不到。 */
 	return register_kprobe(kp);
 }
 
 static int arm_ret(struct kretprobe *kr)
 {
-	if (!kr->kp.symbol_name || !sym_present(kr->kp.symbol_name))
-		return -ENOENT;
 	return register_kretprobe(kr);
 }
 
@@ -1828,23 +1828,23 @@ static int __init mymod_init(void)
 				if (log_hits)
 					pr_info(DRV ": inline partial %d/4, rolled back\n", ih);
 			}
-			if (arm(&kp_kill))
+			if ((kp_kill_err = arm(&kp_kill)))
 				crit_fail++;
-			if (arm(&kp_tkill))
+			if ((kp_tkill_err = arm(&kp_tkill)))
 				crit_fail++;
-			if (arm(&kp_tgkill))
+			if ((kp_tgkill_err = arm(&kp_tgkill)))
 				crit_fail++;
-			if (arm(&kp_attr))
+			if ((kp_attr_err = arm(&kp_attr)))
 				crit_fail++;
 		}
 	} else {
-		if (arm(&kp_kill))
+		if ((kp_kill_err = arm(&kp_kill)))
 			crit_fail++;
-		if (arm(&kp_tkill))
+		if ((kp_tkill_err = arm(&kp_tkill)))
 			crit_fail++;
-		if (arm(&kp_tgkill))
+		if ((kp_tgkill_err = arm(&kp_tgkill)))
 			crit_fail++;
-		if (arm(&kp_attr))
+		if ((kp_attr_err = arm(&kp_attr)))
 			crit_fail++;
 	}
 
@@ -1919,10 +1919,13 @@ static int __init mymod_init(void)
 
 	/* 一行状态，落 dmesg 由 load.sh 抓进模块目录的 status.log。
 	 * 不新增任何 /proc 或 /sys 节点。 */
-	pr_info("mymod status: ihook=%d kill=%d tkill=%d tgkill=%d attr=%d connect=%d on_kill=%d on_attr=%d protect=%s\n",
+	pr_info("mymod status: ihook=%d/4 kp_kill=%d/%d kp_tkill=%d/%d kp_tgkill=%d/%d kp_attr=%d/%d on_kill=%d on_attr=%d protect=%s\n",
 		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
-		ih_kill.installed, ih_tkill.installed, ih_tgkill.installed,
-		ih_attr.installed, ih_connect.installed, (int)on_kill, (int)on_attr,
+		kp_kill.registered, kp_kill_err,
+		kp_tkill.registered, kp_tkill_err,
+		kp_tgkill.registered, kp_tgkill_err,
+		kp_attr.registered, kp_attr_err,
+		(int)on_kill, (int)on_attr,
 		protect_comm ? protect_comm : "-");
 
 	return 0;
@@ -1959,7 +1962,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("5.7");
+MODULE_VERSION("5.8");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
