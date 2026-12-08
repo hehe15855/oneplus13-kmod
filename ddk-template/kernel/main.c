@@ -1503,8 +1503,7 @@ static void __exit mymod_exit(void)
 	/* 卸载前放回原位（用备份的父节点，不是 kernel_kobj） */
 	/* 按备份的父节点加回去，让内核的 teardown 能正常走完 */
 	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
-		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)
-");
+		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 
 	/* 先把 inline hook 还原：漏一个，模块卸载后那条补丁就跳进已释放内存 */
 	ihook_exit();
