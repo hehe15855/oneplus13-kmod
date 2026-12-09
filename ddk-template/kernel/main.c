@@ -691,8 +691,6 @@ __asm__(
  */
 static bool on_ihook;
 
-/* kobject_del 之后要记住原来的父节点，exit 时按它加回去 */
-static struct kobject *mymod_parent_backup;
 
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
 static ih_patch_arr_fn ih_patch_arr;
@@ -2011,46 +2009,44 @@ static int __init mymod_init(void)
 		pr_debug(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
 
-	/* 摘掉 /sys/module/mymod。
+	/* 不自己摘 /sys/module/mymod —— 学 SUSFS 的做法。
 	 *
-	 * SUSFS 不管这一层 —— 实测它自己的 susfs_guard_lkm 在 /sys/module 里
-	 * 就是露着的，hide_modules 只处理 /proc/modules 和 /proc/kallsyms。
-	 * fgetpriority / kernelsu 都是靠 kobject_del 自己摘的。
+	 * 【实测依据】susfs_guard_lkm 自己的 /sys/module 目录在系统里是可见的
+	 * （/sys/module/susfs_guard_lkm 存在），它只让 SUSFS 负责从
+	 * /proc/modules 和 /proc/kallsyms 删行，自己完全不动 kobject。
 	 *
-	 * exit 里必须 add 回去：内核的 mod_sysfs_teardown 还要操作这个 kobject。
-	 * add 那一下 sysfs 会发现组状态不一致报一条 WARNING，只在卸载时出现，
-	 * panic_on_warn=0 不影响运行，fgetpriority 一直如此。
-	 */
-	/* /proc 目录项过滤：换 inode 的 iterate_shared，全程不碰代码段。
-	 * 失败只会把自己关掉（on_hide_proc=0），不影响模块其余部分。 */
-	if (on_hidepro)
-		hidepro_init();
-
-	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
-	kobject_del(&THIS_MODULE->mkobj.kobj);
+	 * 【自己 kobject_del 的后果】内核在模块卸载时 mod_sysfs_teardown 找不到
+	 * 那组 sysfs 条目，打一条 WARNING，把 tainted 的 bit 9 置上。tainted 是
+	 * 累积量，置上就再也清不掉 —— 实测就是这样留下了 512。
+	 *
+	 * 现在交给 SUSFS：它的 hide_modules 名单里本来就有 mymod，
+	 * /proc/modules 与 /proc/kallsyms 的行它已经在删。我们这边什么都不做，
+	 * /sys/module/mymod 跟 susfs_guard_lkm 一样可见。 */
 
 	{
 		unsigned int *tm = (unsigned int *)my_lookup_name("tainted_mask");
 
 		if (tm) {
-			/* 抹掉 tainted_mask 里与我们相关的两位。
+			/* 只清 tainted 的 bit 9，保留 bit 12/13。
 			 *
-			 * 【原代码清错了位，2026-12-09 实测发现】
-			 * 原来清的是 bit 9，但 bit 9 是 TAINT_WARN(512)，不是未签名模块。
-			 * /proc/sys/kernel/tainted 一直读到 4096，因为真正被置上的是：
-			 *   bit 12 TAINT_OOT_MODULE      (4096) 载入了树外模块
-			 *   bit 13 TAINT_UNSIGNED_MODULE (8192) 模块没签名
+			 * 【方向要搞对】这台机器 /proc/modules 里有 244 个 (O) 树外模块
+			 * （camera_extension / qca_cld3_peach_v2 / oplus_bsp_* 等一加原厂
+			 * 驱动），所以 bit 12 在开机时就被置上了 —— tainted=4096 是原厂
+			 * 基线，不是我们造成的。
 			 *
-			 * tainted 权限是 0644，App 与 adb shell 都能直接读；
-			 * 读到一个非零值就等于「内核被动过」，前面所有隐藏都白做。
+			 * 之前的版本把 bit 12/13 也清了，tainted 变成 0，反而比原厂还干净，
+			 * 一个知道「一加 13 就该 4096」的检测方看到 0 立刻起疑。
 			 *
-			 * 只清这两位，不动 TAINT_WARN / TAINT_TEST 等系统可能本来
-			 * 就有的位 —— 那些跟模块加载无关，抹掉只是丢失真实信息。 */
+			 * 真正该清的是 bit 9 TAINT_WARN：我们自己 kobject_del 引发的那条
+			 * sysfs WARNING 留下的。这个版本已经不再 kobject_del（学 SUSFS），
+			 * 所以以后不会再产生；历史遗留的这一位清掉即可。
+			 *
+			 * 结果：tainted 回到 4096，与没改过的原厂机器完全一致。 */
 			/* bit 9 也清：实测本机 /proc/modules 里本来就有 (O) 树外模块
 			 * （camera_extension / qca_cld3_peach_v2 / oplus_bsp_* 等一加原厂驱动），
 			 * 所以 bit 12 在模块加载前就是置上的；清完剩的 512 是 bit 9 TAINT_WARN，
 			 * 历史 WARN 累积值，不清就永远留着。目标是 tainted 归零。 */
-			*tm &= ~((1u << 9) | (1u << 12) | (1u << 13));
+			*tm &= ~(1u << 9);
 			pr_debug(DRV ": tainted cleared, now=%u\n", *tm);
 		}
 	}
@@ -2071,10 +2067,6 @@ static int __init mymod_init(void)
 static void __exit mymod_exit(void)
 {
 	shadow_disarm();
-
-	/* 按备份的父节点加回去，让内核的 teardown 能正常走完 */
-	if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup, "%s", THIS_MODULE->name))
-		pr_err(DRV ": kobject_add failed on exit (sysfs entry not restored)\n");
 
 	/* 先把 /proc 的 fops 还原，再动别的 */
 	if (on_hidepro)
@@ -2099,7 +2091,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.9");
+MODULE_VERSION("7.0");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
