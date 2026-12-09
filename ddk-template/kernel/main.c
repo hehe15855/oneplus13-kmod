@@ -48,7 +48,16 @@ static bool on_maps = true;
 static bool on_status = true;
 static bool on_tcp = true;
 
-static unsigned int uid_min = 10000;
+/* 门槛从 10000 降到 2000。
+ *
+ * 【为什么要改】原来的 10000 只保住 App（uid 10202 这类）。实测发现
+ * adb shell 是 uid 2000，直接落在保护范围外：它能读 /proc/net/tcp 里的
+ * 38888、/proc/net/unix 里的 frida，也能直连端口 —— 等于对 shell 不设防。
+ *
+ * 2000 是 Android 的 shell 用户，比它更低的是 system(1000) 和 root(0)：
+ * 那些进程高频 kill/connect，放进来风险高，而且它们本来也不该被拦。
+ * 定在 2000 之后，shell 与 App 同受保护，system 及以上不受影响。 */
+static unsigned int uid_min = 2000;
 
 static bool on_adb = true;
 
@@ -361,6 +370,68 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 }
 
 
+/* 前向声明：跳转目标定义在 kill 段，这里先用 */
+static noinline __nocfi long stub_econnrefused(void *a);
+
+/* ---------- connect：挡端口探测 ---------- */
+/*
+ * 这一层原来只有 inline hook 版本（ih_connect_handler），而 inline hook
+ * 需要 on_ihook=1 才会安装。默认 on_ihook=0，ihook_init 第一行就返回，
+ * 所以 connect hook 从来没挂上过 —— 2026-12-09 实测：App 与 adb shell
+ * 用 nc -z 127.0.0.1 38888 都是 rc=0，端口探测一路畅通。
+ *
+ * 【为什么不 hook __arm64_sys_connect】
+ * 那条路要读用户态的 sockaddr，只能用 copy_from_user —— 而 pre_handler
+ * 跑在 BRK 异常上下文，走缺页路径会卡死（v6.3 的教训）。想换
+ * copy_from_user_nofault 也不行：实测 __ksymtab 里没有它，模块调不到。
+ *
+ * 【为什么 hook tcp_v4_connect / tcp_v6_connect】
+ * 这两个函数拿到的 uaddr 已经是内核态地址（用户态那份早已拷贝过来），
+ * 直接读内存是安全的，不需要任何 copy_from_user。
+ * 而且它们不是 syscall wrapper —— 参数直接在寄存器里，不用再解一层 pt_regs。
+ *
+ * sockaddr_in 与 sockaddr_in6 的端口都在偏移 2，两字节大端，所以同一个
+ * handler 能同时处理 IPv4 和 IPv6。
+ */
+static int connect_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	unsigned char *sa;
+	unsigned short port;
+
+	if (!on_connect || !uid_is_app())
+		return 0;
+
+	/* tcp_v4_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+	 * x0=sk  x1=uaddr  x2=addr_len，都是直接参数 */
+	sa = (unsigned char *)regs->regs[1];
+	if (!sa)
+		return 0;
+	/* 必须是指向内核的指针：用户态地址在这里出现说明判断有误，直接放行 */
+	if ((unsigned long)sa < 0xffff000000000000UL)
+		return 0;
+	if ((int)regs->regs[2] < 4)
+		return 0;
+
+	port = ((unsigned short)sa[2] << 8) | (unsigned short)sa[3];
+	if (!port_is_hidden(port))
+		return 0;
+
+	atomic64_inc(&n_connect);
+	/* 对调用方等价于「这个端口没有服务在听」 */
+	instruction_pointer_set(regs, (unsigned long)stub_econnrefused);
+	return 1;
+}
+
+static struct kprobe kp_connect = {
+	.symbol_name = "tcp_v4_connect",
+	.pre_handler = connect_pre,
+};
+
+static struct kprobe kp_connect6 = {
+	.symbol_name = "tcp_v6_connect",
+	.pre_handler = connect_pre,
+};
+
 /* ---------- 5. 探活层 ---------- */
 /*
  * 名字已经改成 kworker 了，但检测方还有两招最便宜的：
@@ -393,6 +464,12 @@ static atomic64_t n_kill, n_tkill, n_tgkill, n_attr, n_connect;
 static noinline __nocfi long stub_esrch(void *a)
 {
 	return -ESRCH;
+}
+
+/* connect 用：对调用方等价于「这个端口没有服务在听」 */
+static noinline __nocfi long stub_econnrefused(void *a)
+{
+	return -ECONNREFUSED;
 }
 
 /* RCU 下逐个字节读 comm：task_struct 不会因为我们读它而消失 */
@@ -1861,7 +1938,7 @@ static int arm_ret(struct kretprobe *kr)
 static void disarm_all(void)
 {
 	struct kprobe *all[] = {
-		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_getpid,
+		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_getpid, &kp_connect, &kp_connect6,
 	};
 	struct kretprobe *rets[] = { &kr_stat, &kr_tcp, &kr_tcp6, &kr_unix };
 	int i;
@@ -1954,6 +2031,25 @@ static int __init mymod_init(void)
 		on_maps = false;
 	}
 
+	/* connect 拦截：装不上不算致命，只是端口探测这条路会露出。
+	 * 装不上时把开关关掉，避免上层以为它在工作。 */
+	if (on_connect) {
+		int e4 = arm(&kp_connect);
+		int e6 = arm(&kp_connect6);
+
+		/* 两条都要：只挂上 v4 的话，走 IPv6 的探测照样能连上。
+		 * 任意一条失败就把整层关掉，避免上层以为它在工作。 */
+		if (e4 || e6) {
+			if (!e4)
+				unregister_kprobe(&kp_connect);
+			if (!e6)
+				unregister_kprobe(&kp_connect6);
+			on_connect = false;
+			if (log_hits)
+				pr_debug(DRV ": connect probe unavailable (v4=%d v6=%d)\n", e4, e6);
+		}
+	}
+
 	/* v6.5a：只在开关打开时挂，失败就关掉开关，不影响其他层 */
 	if (on_getpid_probe && arm(&kp_getpid))
 		on_getpid_probe = false;
@@ -1980,7 +2076,7 @@ static int __init mymod_init(void)
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 
-	/* 抹掉 tainted_mask 里的 TAINT_UNSIGNED_MODULE（bit 9）。
+	/* 抹掉 tainted_mask 里的 TAINT_OOT_MODULE(bit12)+TAINT_UNSIGNED_MODULE(bit13)（原写法 bit 9 是错的，bit9 是 TAINT_WARN）。
 	 * 加载未签名模块会置这一位，而 /proc/sys/kernel/tainted 是 0644，
 	 * 任何 App 都能读——4608 这个数直接等于"内核被改过"。
 	 * 只清我们自己的那一位，不动 TAINT_TEST 等系统原有的。 */
@@ -1988,7 +2084,7 @@ static int __init mymod_init(void)
 		unsigned int *tm = (unsigned int *)my_lookup_name("tainted_mask");
 
 		if (tm) {
-			*tm &= ~(1u << 9);
+			*tm &= ~((1u << 12) | (1u << 13));
 			pr_debug(DRV ": tainted cleared, now=%u\n", *tm);
 		}
 	}
@@ -2037,7 +2133,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.6");
+MODULE_VERSION("6.7");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
