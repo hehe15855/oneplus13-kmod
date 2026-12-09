@@ -918,24 +918,6 @@ static int   (*p_set_memory_x)(unsigned long, int);
 static int   (*p_set_memory_nx)(unsigned long, int);
 static int   (*p_patch_text)(void *[], u32[], int);
 
-static int __maybe_unused my_resolve_symbols(void)
-{
-	p_module_alloc   = (void *)my_lookup_name("module_alloc");
-	p_module_memfree = (void *)my_lookup_name("module_memfree");
-	p_set_memory_x   = (void *)my_lookup_name("set_memory_x");
-	p_set_memory_nx  = (void *)my_lookup_name("set_memory_nx");
-	p_patch_text     = (void *)my_lookup_name("aarch64_insn_patch_text");
-
-	if (!p_module_alloc || !p_module_memfree || !p_set_memory_x ||
-	    !p_set_memory_nx || !p_patch_text) {
-		pr_err(DRV ": symbol resolve failed (alloc=%d free=%d x=%d nx=%d patch=%d)\n",
-		       !!p_module_alloc, !!p_module_memfree, !!p_set_memory_x,
-		       !!p_set_memory_nx, !!p_patch_text);
-		return -ENOENT;
-	}
-	if (log_hits) pr_debug(DRV ": symbols resolved via /proc/kallsyms\n");
-	return 0;
-}
 
 static void *ih_lookup(const char *name)
 {
@@ -1315,17 +1297,6 @@ static int ihook_exit(void)
 
 
 
-/* 入口已经是 ldr x16,#8 ; br x16 —— 别人挂过了 */
-static bool sym_already_hooked(void *addr)
-{
-	u32 a, b;
-
-	if (!addr)
-		return true;
-	a = *(u32 *)addr;
-	b = *((u32 *)addr + 1);
-	return (a & 0xFF00001Fu) == 0x58000010u && (b & 0xFFFFFC1Fu) == 0xD61F0000u;
-}
 
 
 
@@ -1755,56 +1726,6 @@ static long m_switch(unsigned long arg)
 	return 0;
 }
 
-long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
-{
-	struct pt_regs *r = (struct pt_regs *)regs;
-	int cmd;
-	unsigned long arg3;
-
-	if (!r)
-		return 0;
-	if ((int)r->regs[0] != MYMOD_MAGIC)
-		return 0;
-	cmd = (int)r->regs[1];
-	arg3 = (unsigned long)r->regs[2];
-
-	/* 影子页：只保护调用者自己的页，不碰任何全局状态，
-	 * 所以这一条对 App 开放（App 才能给自己上影子页）。 */
-	if (cmd == MC_SHADOW) {
-		if (!arg3 || (arg3 & 0xFFF))
-			return -EINVAL;
-		return shadow_arm_at(arg3);
-	}
-
-	/* 其余命令只有 root/system 能走；app 调了直接当非法参数打发，
-	 * 否则任何应用都能 MC_SWITCH 把隐藏关掉 */
-	if (uid_is_app())
-		return -EPERM;
-
-	switch (cmd) {
-	case MC_STATUS:
-		return m_status(arg3);
-	case MC_SWITCH:
-		return m_switch(arg3);
-	case MC_HIDEPID:
-		{
-			unsigned long fl;
-			long ret = 0;
-
-			if ((long)arg3 <= 0)
-				return -EINVAL;
-			spin_lock_irqsave(&hide_lock, fl);
-			if (hide_pid_cnt >= HIDE_MAX)
-				ret = -ENOSPC;
-			else
-				hide_pids[hide_pid_cnt++] = (pid_t)arg3;
-			spin_unlock_irqrestore(&hide_lock, fl);
-			return ret;
-		}
-	default:
-		return -EINVAL;
-	}
-}
 
 /* ---------- 11. 进程隐藏（filldir64） ---------- */
 /*
@@ -1843,23 +1764,6 @@ static bool name_is_hidden(const char *name, int namlen)
 	return hit;
 }
 
-long __maybe_unused ih_filldir_handler(const struct pt_regs *regs)
-{
-	struct pt_regs *r = (struct pt_regs *)regs;
-	const char *name;
-	int namlen;
-
-	if (!on_hide_proc || !r || !uid_is_app())
-		return 0;
-	name = (const char *)r->regs[1];
-	namlen = (int)r->regs[2];
-	if (!name || namlen <= 0)
-		return 0;
-	if (!name_is_hidden(name, namlen))
-		return 0;
-	atomic64_inc(&n_hidepro);
-	return 1;
-}
 
 void *ih_prctl_ptr   __attribute__((used));
 void *ih_filldir_ptr __attribute__((used));
@@ -1907,13 +1811,6 @@ static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 
-/* LinYu 式：先探后装。
- * 探不到符号就不注册 —— 一个装不上的入口留在体系里只会增加不确定行为。
- */
-static bool sym_present(const char *name)
-{
-	return kp_lookup(name) != 0;
-}
 
 static int arm(struct kprobe *kp)
 {
