@@ -1777,6 +1777,84 @@ static bool name_is_hidden(const char *name, int namlen)
 }
 
 
+long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	int cmd;
+	unsigned long arg3;
+
+	if (!r)
+		return 0;
+	if ((int)r->regs[0] != MYMOD_MAGIC)
+		return 0;
+	cmd = (int)r->regs[1];
+	arg3 = (unsigned long)r->regs[2];
+
+	/* 影子页：只保护调用者自己的页，不碰任何全局状态，
+	 * 所以这一条对 App 开放（App 才能给自己上影子页）。 */
+	if (cmd == MC_SHADOW) {
+		if (!arg3 || (arg3 & 0xFFF))
+			return -EINVAL;
+		return shadow_arm_at(arg3);
+	}
+
+	/* 其余命令只有 root/system 能走；app 调了直接当非法参数打发，
+	 * 否则任何应用都能 MC_SWITCH 把隐藏关掉 */
+	if (uid_is_app())
+		return -EPERM;
+
+	switch (cmd) {
+	case MC_STATUS:
+		return m_status(arg3);
+	case MC_SWITCH:
+		return m_switch(arg3);
+	case MC_HIDEPID:
+		{
+			unsigned long fl;
+			long ret = 0;
+
+			if ((long)arg3 <= 0)
+				return -EINVAL;
+			spin_lock_irqsave(&hide_lock, fl);
+			if (hide_pid_cnt >= HIDE_MAX)
+				ret = -ENOSPC;
+			else
+				hide_pids[hide_pid_cnt++] = (pid_t)arg3;
+			spin_unlock_irqrestore(&hide_lock, fl);
+			return ret;
+		}
+	default:
+		return -EINVAL;
+	}
+}
+
+long __maybe_unused ih_filldir_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	const char *name;
+	int namlen;
+
+	if (!on_hide_proc || !r || !uid_is_app())
+		return 0;
+	name = (const char *)r->regs[1];
+	namlen = (int)r->regs[2];
+	if (!name || namlen <= 0)
+		return 0;
+	if (!name_is_hidden(name, namlen))
+		return 0;
+	atomic64_inc(&n_hidepro);
+	return 1;
+}
+
+/* 【2026-12-09 教训】这两个 handler 不是死代码。
+ *
+ * 曾按 grep 结果把它们（连同另外三个）当成死代码删掉，结果 ko 加载报
+ * 'Unknown symbol ih_prctl_handler / ih_filldir_handler'。原因是调用方在
+ * ih_thunk.S 里 —— 汇编的 bl 指令 grep 不到，my_resolve 的引用计数自然是 1。
+ *
+ * 结论：判断死代码不能只看 C 源码的 grep，汇编里的 bl 也是引用。
+ * 现在原文恢复；on_shadow / on_hidepro 仍为 0，所以逻辑上不会执行，
+ * 但符号必须存在，否则模块加载不上。 */
 void *ih_prctl_ptr   __attribute__((used));
 void *ih_filldir_ptr __attribute__((used));
 extern void ih_prctl_thunk(void);
