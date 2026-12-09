@@ -2091,7 +2091,11 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("7.0");
+/* 不写 MODULE_VERSION —— 让 /sys/module/mymod/version 保持为空。
+ *
+ * 实测原厂模块里 camera_extension 是 3.11，而 qca_cld3_peach_v2 /
+ * oplus_bsp_geas_system / rmnet_aps 全是空。留一个 "7.1" 白名单里
+ * 查不到，反倒显眼；版本号记在 module.prop 里，管理器界面照样能看到。 */
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
