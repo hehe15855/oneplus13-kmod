@@ -59,6 +59,17 @@ static bool on_tcp = true;
  * 定在 2000 之后，shell 与 App 同受保护，system 及以上不受影响。 */
 static unsigned int uid_min = 2000;
 
+/* 白名单 uid：这些进程即便 uid >= uid_min 也不做隐藏、不拦 connect。
+ *
+ * 存在理由：本机 proot（DSH 容器）跑在自己的 App uid 下（实测 10376），
+ * 满足 uid >= uid_min 的条件，于是被自己的 connect 层挡住了 ——
+ * frida 客户端连 127.0.0.1:38888 直接 ECONNREFUSED，隐藏把自己人一起埋了。
+ *
+ * config 写法：allow_uid=10376,10474（逗号分隔，最多 8 个）。
+ * 只影响「是否把它当要防的 app」，不影响它是被隐藏的目标。 */
+static unsigned int allow_uids[8];
+static int allow_uid_n;
+
 static bool on_adb = true;
 
 static bool log_hits;
@@ -128,13 +139,26 @@ struct saved_ctx {
 };
 static DEFINE_PER_CPU(struct saved_ctx, ctx);
 
+static inline bool uid_allowed(unsigned int u)
+{
+	int i;
+	for (i = 0; i < allow_uid_n; i++)
+		if (allow_uids[i] == u)
+			return true;
+	return false;
+}
+
 static inline bool uid_is_app(void)
 {
+	unsigned int u;
 	/* 中断上下文里 current 不代表「谁在读」，直接放行到不改写的分支，
 	 * 避免拿一个无意义 uid 去决定要不要动 seq_file 缓冲。 */
 	if (in_interrupt())
 		return false;
-	return from_kuid_munged(current_user_ns(), current_uid()) >= uid_min;
+	u = from_kuid_munged(current_user_ns(), current_uid());
+	if (uid_allowed(u))
+		return false;
+	return u >= uid_min;
 }
 
 /*
@@ -2209,6 +2233,21 @@ static void load_config(void)
 			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
 			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
 			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
+			else if (!strcmp(k, "allow_uid")) {
+				/* 逗号分隔，最多 8 个：allow_uid=10376,10474 */
+				char *pp = v;
+				allow_uid_n = 0;
+				while (pp && *pp && allow_uid_n < 8) {
+					char *qq;
+					unsigned int tt;
+					while (*pp == ' ' || *pp == ',') pp++;
+					if (!*pp) break;
+					tt = (unsigned int)simple_strtoul(pp, &qq, 10);
+					if (qq == pp) break;
+					allow_uids[allow_uid_n++] = tt;
+					pp = qq;
+				}
+			}
 			else if (!strcmp(k, "protect_pid")) { int tmp; if (!kstrtoint(v, 10, &tmp)) protect_pid = tmp; }
 			else if (!strcmp(k, "protect_comm"))
 				strscpy(protect_comm_buf, v, sizeof(protect_comm_buf));
