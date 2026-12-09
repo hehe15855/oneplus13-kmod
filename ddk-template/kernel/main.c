@@ -1210,11 +1210,23 @@ static int ihook_init(void)
 
 	if (!on_ihook)
 		return 0;
-	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
-	if (!ih_patch_arr) {
-		if (log_hits) pr_debug(DRV ": ihook: no patch_text, fall back to kprobe\n");
+	/* 【这里原来有 bug】p_patch_text 是 static 函数指针，只声明、从没赋值。
+	 * 直接把它赋给 ih_patch_arr 等于永远拿到 NULL，于是每次 ihook 都在下面的
+	 * if (!ih_patch_arr) 就返回了 —— 历史上那个「ihook 恒 0/4」不是符号找不到，
+	 * 是根本没去查过。日志写的是 no patch_text，看着像系统限制，其实是
+	 * 自己漏了这一行查找。
+	 *
+	 * aarch64_insn_patch_text 带 __kprobes 标记，kprobe 探针挂不上，所以
+	 * my_lookup_name 的第一跳 kp_lookup 必然失败，会自动落到
+	 * kallsyms_lookup_name 那一跳去拿真实地址。 */
+	if (!p_patch_text)
+		p_patch_text = (void *)my_lookup_name("aarch64_insn_patch_text");
+	if (!p_patch_text) {
+		pr_info(DRV ": ihook: aarch64_insn_patch_text not found, staying on kprobe\n");
 		return 0;
 	}
+	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
+	if (log_hits) pr_info(DRV ": ihook: patch_text=%px, installing\n", p_patch_text);
 	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
 		ok++;
 	if (!ih_install(&ih_tkill,  &ih_tkill_ptr,  "__arm64_sys_tkill",         (void *)ih_tkill_thunk))
