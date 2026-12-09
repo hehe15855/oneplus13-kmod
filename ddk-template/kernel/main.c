@@ -89,12 +89,7 @@ static unsigned short hide_ports[MAX_HIDE_PORTS] = { 27042, 27043, 38888 };
 static char hide_hex[MAX_HIDE_PORTS][5] = { "69A2", "69A3", "97E8" };
 static int hide_port_cnt = 3;
 
-/* v6.5a 一次性验证开关：在无害 syscall 上验证 instruction_pointer_set + return 1
- * 不会因 BTI/CFI/PAC 出问题。load.sh 每次开机强制写 0，防止崩了变开机循环。 */
-static bool on_getpid_probe;
-/* 探针只对这一个 uid 生效 —— 不给全局改 getpid，否则所有进程拿到同一个
- * 假 pid，系统行为全乱，检测方一眼就看出异常。 */
-static unsigned int getpid_probe_uid;
+
 static void load_config(void);
 
 static bool comm_in_list(const char *comm, const char *list)
@@ -370,6 +365,9 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 }
 
 
+/* connect 段的计数器：它在这个文件里比 kill 段出现得早，单独声明 */
+static atomic64_t n_connect;
+
 /* 前向声明：跳转目标定义在 kill 段，这里先用 */
 static noinline __nocfi long stub_econnrefused(void *a);
 
@@ -442,7 +440,7 @@ static struct kprobe kp_connect6 = {
 static bool on_kill = true;
 static bool on_attr = true;
 
-static atomic64_t n_kill, n_tkill, n_tgkill, n_attr, n_connect;
+static atomic64_t n_kill, n_tkill, n_tgkill, n_attr;
 
 /* ---------- 跳转目标 ----------
  *
@@ -1859,47 +1857,6 @@ static struct kretprobe kr_tcp6 = {
 };
 /* /proc/self/maps 里藏掉注入库：直接把 vm_file 摘掉，内核就不打印文件名。
  * 纯数据操作，不碰代码段，比改 buf 彻底。 */
-/* ---------- v6.5a 跳转机制验证探针 ----------
- *
- * 目的：在无害 syscall 上确认 instruction_pointer_set() + return 1 这套
- * 跳转写法不会因为 BTI / CFI / PAC 出问题，再拿它去改 kill。
- *
- * 为什么选 getpid：无参数、无副作用，而且被所有进程高频调用 ——
- * 跳转要是坏的，开开关后立刻暴露，不用等某个特定操作。
- *
- * 默认关闭；load.sh 每次开机强制写 on_getpid_probe=0，
- * 万一验证时崩了，重启后不会变成开机循环。
- */
-static noinline long getpid_stub(void *unused)
-{
-	return 42;
-}
-
-static int getpid_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	/* 三重门控：
-	 *   开关  —— config 里显式打开
-	 *   uid   —— 只对一个 uid 生效，别动全局 getpid
-	 *   protect_pid —— 只有 fs18 真在跑（load.sh 写入了 pid）时才可能触发。
-	 * 最后这条是关键：重启后 fs18 不在，load.sh 会把 protect_pid 写 0，
-	 * 探针就永远不会触发 —— 所以不需要靠 load.sh 去清 on_getpid_probe，
-	 * 也就避免了「安装/开机流程跑 load.sh 把开关清掉、导致根本测不了」。 */
-	if (!on_getpid_probe || !getpid_probe_uid || protect_pid <= 0)
-		return 0;
-	/* 只对指定 uid 生效：其他进程的 getpid 完全不受影响，
-	 * 系统行为和隐藏面都不会被这个探针碰到。 */
-	if (from_kuid_munged(current_user_ns(), current_uid()) != getpid_probe_uid)
-		return 0;
-	/* 只改寄存器，不调用任何复杂函数 */
-	instruction_pointer_set(regs, (unsigned long)getpid_stub);
-	return 1;
-}
-
-static struct kprobe kp_getpid = {
-	.symbol_name = "__arm64_sys_getpid",
-	.pre_handler = getpid_pre,
-};
-
 static struct kprobe kp_maps = {
 	.symbol_name = "show_map_vma",
 	.pre_handler = maps_pre,
@@ -1938,7 +1895,7 @@ static int arm_ret(struct kretprobe *kr)
 static void disarm_all(void)
 {
 	struct kprobe *all[] = {
-		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_getpid, &kp_connect, &kp_connect6,
+		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_connect, &kp_connect6,
 	};
 	struct kretprobe *rets[] = { &kr_stat, &kr_tcp, &kr_tcp6, &kr_unix };
 	int i;
@@ -2050,10 +2007,6 @@ static int __init mymod_init(void)
 		}
 	}
 
-	/* v6.5a：只在开关打开时挂，失败就关掉开关，不影响其他层 */
-	if (on_getpid_probe && arm(&kp_getpid))
-		on_getpid_probe = false;
-
 	if (log_hits)
 		pr_debug(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
@@ -2133,7 +2086,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.7");
+MODULE_VERSION("6.8");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
@@ -2279,13 +2232,7 @@ static void load_config(void)
 					hide_port_cnt = n;
 				}
 			}
-			else if (!strcmp(k, "on_getpid_probe"))
-				on_getpid_probe = (v[0] == '1');
-			else if (!strcmp(k, "getpid_probe_uid")) {
-				unsigned int nu = 0;
-				if (!kstrtouint(v, 10, &nu))
-					getpid_probe_uid = nu;
-			}
+
 		}
 		line = nl ? nl + 1 : NULL;
 	}
