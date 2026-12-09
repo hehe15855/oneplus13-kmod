@@ -2029,14 +2029,23 @@ static int __init mymod_init(void)
 	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 
-	/* 抹掉 tainted_mask 里的 TAINT_OOT_MODULE(bit12)+TAINT_UNSIGNED_MODULE(bit13)（原写法 bit 9 是错的，bit9 是 TAINT_WARN）。
-	 * 加载未签名模块会置这一位，而 /proc/sys/kernel/tainted 是 0644，
-	 * 任何 App 都能读——4608 这个数直接等于"内核被改过"。
-	 * 只清我们自己的那一位，不动 TAINT_TEST 等系统原有的。 */
 	{
 		unsigned int *tm = (unsigned int *)my_lookup_name("tainted_mask");
 
 		if (tm) {
+			/* 抹掉 tainted_mask 里与我们相关的两位。
+			 *
+			 * 【原代码清错了位，2026-12-09 实测发现】
+			 * 原来清的是 bit 9，但 bit 9 是 TAINT_WARN(512)，不是未签名模块。
+			 * /proc/sys/kernel/tainted 一直读到 4096，因为真正被置上的是：
+			 *   bit 12 TAINT_OOT_MODULE      (4096) 载入了树外模块
+			 *   bit 13 TAINT_UNSIGNED_MODULE (8192) 模块没签名
+			 *
+			 * tainted 权限是 0644，App 与 adb shell 都能直接读；
+			 * 读到一个非零值就等于「内核被动过」，前面所有隐藏都白做。
+			 *
+			 * 只清这两位，不动 TAINT_WARN / TAINT_TEST 等系统可能本来
+			 * 就有的位 —— 那些跟模块加载无关，抹掉只是丢失真实信息。 */
 			*tm &= ~((1u << 12) | (1u << 13));
 			pr_debug(DRV ": tainted cleared, now=%u\n", *tm);
 		}
