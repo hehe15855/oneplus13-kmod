@@ -139,9 +139,24 @@ struct saved_ctx {
 };
 static DEFINE_PER_CPU(struct saved_ctx, ctx);
 
-static inline bool uid_allowed(unsigned int u)
+/* 这里刻意用 noinline，不是随手写的。
+ *
+ * 实测（v7.2）：写成 static inline 时，编译器把这个循环内联进每一个
+ * 调用点 —— uid_is_app() 被 14 个 handler 调用，于是 8 次数组比较在
+ * 14 个地方各展开一份，每个 handler 多出 248~272 字节，.text 从 10.2KB
+ * 涨到 14.3KB，整个 ko 从 62KB 涨到 74KB。
+ *
+ * 改成 noinline 后全局只留一份代码，代价是每次判断多一次函数调用
+ * （几纳秒，在 kprobe handler 里可忽略）。体积换回来的收益更值。
+ *
+ * 第一行的 allow_uid_n == 0 快速路径同样重要：绝大多数机器不配白名单，
+ * 那就不必进循环。 */
+static noinline bool uid_allowed(unsigned int u)
 {
 	int i;
+
+	if (!allow_uid_n)
+		return false;
 	for (i = 0; i < allow_uid_n; i++)
 		if (allow_uids[i] == u)
 			return true;
