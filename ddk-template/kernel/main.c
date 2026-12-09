@@ -2046,7 +2046,11 @@ static int __init mymod_init(void)
 			 *
 			 * 只清这两位，不动 TAINT_WARN / TAINT_TEST 等系统可能本来
 			 * 就有的位 —— 那些跟模块加载无关，抹掉只是丢失真实信息。 */
-			*tm &= ~((1u << 12) | (1u << 13));
+			/* bit 9 也清：实测本机 /proc/modules 里本来就有 (O) 树外模块
+			 * （camera_extension / qca_cld3_peach_v2 / oplus_bsp_* 等一加原厂驱动），
+			 * 所以 bit 12 在模块加载前就是置上的；清完剩的 512 是 bit 9 TAINT_WARN，
+			 * 历史 WARN 累积值，不清就永远留着。目标是 tainted 归零。 */
+			*tm &= ~((1u << 9) | (1u << 12) | (1u << 13));
 			pr_debug(DRV ": tainted cleared, now=%u\n", *tm);
 		}
 	}
@@ -2095,7 +2099,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.8");
+MODULE_VERSION("6.9");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
