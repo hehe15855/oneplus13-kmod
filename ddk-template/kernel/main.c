@@ -72,6 +72,20 @@ static const char *const sus_tokens[] = {
 static char protect_comm_buf[64] = "fs18";
 static char *protect_comm = protect_comm_buf;
 static int protect_pid;
+
+/* 端口不再写死：从 config 的 hide_ports 读，init 时预转成 /proc/net/tcp
+ * 里那种大写十六进制串，运行时只做 memcmp（kprobe 上下文里不能 snprintf）。 */
+#define MAX_HIDE_PORTS 8
+static unsigned short hide_ports[MAX_HIDE_PORTS] = { 27042, 27043, 38888 };
+static char hide_hex[MAX_HIDE_PORTS][5] = { "69A2", "69A3", "97E8" };
+static int hide_port_cnt = 3;
+
+/* v6.5a 一次性验证开关：在无害 syscall 上验证 instruction_pointer_set + return 1
+ * 不会因 BTI/CFI/PAC 出问题。load.sh 每次开机强制写 0，防止崩了变开机循环。 */
+static bool on_getpid_probe;
+/* 探针只对这一个 uid 生效 —— 不给全局改 getpid，否则所有进程拿到同一个
+ * 假 pid，系统行为全乱，检测方一眼就看出异常。 */
+static unsigned int getpid_probe_uid;
 static void load_config(void);
 
 static bool comm_in_list(const char *comm, const char *list)
@@ -169,6 +183,28 @@ static bool has_token(const char *s, size_t len, const char *t, size_t tl)
 		return false;
 	for (i = 0; i + tl <= len; i++)
 		if (!memcmp(s + i, t, tl))
+			return true;
+	return false;
+}
+
+/* 这一行里有没有我们藏起来的端口（hex 形态） */
+static bool line_has_hidden_port(const char *s, size_t len)
+{
+	int i;
+
+	for (i = 0; i < hide_port_cnt; i++)
+		if (has_token(s, len, hide_hex[i], 4))
+			return true;
+	return false;
+}
+
+/* 数字端口是否在隐藏名单里 */
+static bool port_is_hidden(unsigned short p)
+{
+	int i;
+
+	for (i = 0; i < hide_port_cnt; i++)
+		if (hide_ports[i] == p)
 			return true;
 	return false;
 }
@@ -307,11 +343,9 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	len = m->count - start;
 	if (!len)
 		return 0;
-	/* 69A2 = 27042, 69A3 = 27043, 97E8 = 38888 */
+	/* 端口从 config 读（hide_ports），不再写死 */
 	if (!has_sus(m->buf + start, len) &&
-	    !has_token(m->buf + start, len, "69A2", 4) &&
-	    !has_token(m->buf + start, len, "69A3", 4) &&
-	    !has_token(m->buf + start, len, "97E8", 4))
+	    !line_has_hidden_port(m->buf + start, len))
 		return 0;
 
 	/* 往后找行尾，把这一整行切掉 */
@@ -389,7 +423,10 @@ static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
 	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_kill || protect_pid <= 0 || !r)
+	/* uid 门槛放在最前面：系统进程（uid < uid_min）在这里就出去了，
+	 * 完全不碰下面的寄存器操作。万一跳转机制有问题，也只影响 App 的
+	 * kill 调用，不会波及 init / system_server 的开机流程。 */
+	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
 		return 0;
 
 	/* 绝不能在这里用 copy_from_kernel_nofault：
@@ -1012,7 +1049,7 @@ long ih_connect_handler(const struct pt_regs *regs)
 		return 0;
 
 	port = ntohs(hdr[1]);
-	if (port == 27042 || port == 27043 || port == 38888) {
+	if (port_is_hidden(port)) {
 		atomic64_inc(&n_connect);
 		return -ECONNREFUSED;
 	}
@@ -1757,6 +1794,40 @@ static struct kretprobe kr_tcp6 = {
 };
 /* /proc/self/maps 里藏掉注入库：直接把 vm_file 摘掉，内核就不打印文件名。
  * 纯数据操作，不碰代码段，比改 buf 彻底。 */
+/* ---------- v6.5a 跳转机制验证探针 ----------
+ *
+ * 目的：在无害 syscall 上确认 instruction_pointer_set() + return 1 这套
+ * 跳转写法不会因为 BTI / CFI / PAC 出问题，再拿它去改 kill。
+ *
+ * 为什么选 getpid：无参数、无副作用，而且被所有进程高频调用 ——
+ * 跳转要是坏的，开开关后立刻暴露，不用等某个特定操作。
+ *
+ * 默认关闭；load.sh 每次开机强制写 on_getpid_probe=0，
+ * 万一验证时崩了，重启后不会变成开机循环。
+ */
+static noinline long getpid_stub(void *unused)
+{
+	return 42;
+}
+
+static int getpid_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	if (!on_getpid_probe || !getpid_probe_uid)
+		return 0;
+	/* 只对指定 uid 生效：其他进程的 getpid 完全不受影响，
+	 * 系统行为和隐藏面都不会被这个探针碰到。 */
+	if (from_kuid_munged(current_user_ns(), current_uid()) != getpid_probe_uid)
+		return 0;
+	/* 只改寄存器，不调用任何复杂函数 */
+	instruction_pointer_set(regs, (unsigned long)getpid_stub);
+	return 1;
+}
+
+static struct kprobe kp_getpid = {
+	.symbol_name = "__arm64_sys_getpid",
+	.pre_handler = getpid_pre,
+};
+
 static struct kprobe kp_maps = {
 	.symbol_name = "show_map_vma",
 	.pre_handler = maps_pre,
@@ -1795,7 +1866,7 @@ static int arm_ret(struct kretprobe *kr)
 static void disarm_all(void)
 {
 	struct kprobe *all[] = {
-		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr,
+		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_getpid,
 	};
 	struct kretprobe *rets[] = { &kr_stat, &kr_tcp, &kr_tcp6, &kr_unix };
 	int i;
@@ -1888,6 +1959,10 @@ static int __init mymod_init(void)
 		on_maps = false;
 	}
 
+	/* v6.5a：只在开关打开时挂，失败就关掉开关，不影响其他层 */
+	if (on_getpid_probe && arm(&kp_getpid))
+		on_getpid_probe = false;
+
 	if (log_hits)
 		pr_debug(DRV ": armed probe=%d/4 buf-fail=%d uid>=%u\n",
 			4 - crit_fail, soft_fail, uid_min);
@@ -1967,7 +2042,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.4");
+MODULE_VERSION("6.5");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
@@ -2084,6 +2159,42 @@ static void load_config(void)
 			else if (!strcmp(k, "protect_pid")) { int tmp; if (!kstrtoint(v, 10, &tmp)) protect_pid = tmp; }
 			else if (!strcmp(k, "protect_comm"))
 				strscpy(protect_comm_buf, v, sizeof(protect_comm_buf));
+			else if (!strcmp(k, "hide_ports")) {
+				/* 解析成功（至少一个合法端口）才覆盖内置默认，
+				 * 免得 config 漏了这一项就一个端口都不藏。 */
+				char *tok = v, *comma;
+				unsigned short tp[MAX_HIDE_PORTS];
+				char th[MAX_HIDE_PORTS][5];
+				int n = 0, i;
+
+				while (tok && *tok && n < MAX_HIDE_PORTS) {
+					unsigned int np = 0;
+
+					comma = strchr(tok, ',');
+					if (comma)
+						*comma = 0;
+					if (!kstrtouint(tok, 10, &np) && np > 0 && np <= 65535) {
+						tp[n] = (unsigned short)np;
+						scnprintf(th[n], 5, "%04X", np);
+						n++;
+					}
+					tok = comma ? comma + 1 : NULL;
+				}
+				if (n > 0) {
+					for (i = 0; i < n; i++) {
+						hide_ports[i] = tp[i];
+						strscpy(hide_hex[i], th[i], 5);
+					}
+					hide_port_cnt = n;
+				}
+			}
+			else if (!strcmp(k, "on_getpid_probe"))
+				on_getpid_probe = (v[0] == '1');
+			else if (!strcmp(k, "getpid_probe_uid")) {
+				unsigned int nu = 0;
+				if (!kstrtouint(v, 10, &nu))
+					getpid_probe_uid = nu;
+			}
 		}
 		line = nl ? nl + 1 : NULL;
 	}
