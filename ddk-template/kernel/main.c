@@ -371,10 +371,29 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 static bool on_kill = true;
 static bool on_attr = true;
 
-static atomic64_t n_kill, n_attr, n_connect;
+static atomic64_t n_kill, n_tkill, n_tgkill, n_attr, n_connect;
 
-enum { HIT_NONE = 0, HIT_KILL, HIT_TKILL, HIT_TGKILL, HIT_ATTR };
-static DEFINE_PER_CPU(unsigned int, hit_kind);
+/* ---------- 跳转目标 ----------
+ *
+ * 这四个函数是 kprobe pre_handler 里 instruction_pointer_set() 的落点。
+ *
+ * 为什么能这么干（v6.5-probe2 已在真机验证）：
+ *   pre_handler 返回 1 时，ARM64 的 BRK 异常通过 ERET 返回，CPU 直接从
+ *   新的 PC 继续，x0..x7 与 x30(LR) 都保持原状。所以跳到这里等于
+ *   「原函数立即返回这个值」，它的函数体一行都不会执行。
+ *
+ * 对比之前两条走不通的路：
+ *   v6.3 在 pre 里调 copy_from_kernel_nofault —— BRK 上下文里走缺页路径，
+ *        看门狗复位。
+ *   v6.4 在 post 里改 regs->regs[0] —— 那时 x0 还是参数不是返回值，
+ *        把指针改成 -3，函数拿它解引用，锁死。
+ *
+ * 必须是 noinline 且独立地址；__nocfi 防止带 CFI 的内核在跳转时做类型校验。
+ */
+static noinline __nocfi long stub_esrch(void *a)
+{
+	return -ESRCH;
+}
 
 /* RCU 下逐个字节读 comm：task_struct 不会因为我们读它而消失 */
 static void read_comm(struct task_struct *t, char *out)
@@ -422,116 +441,85 @@ static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
-	this_cpu_write(hit_kind, HIT_NONE);
-	/* uid 门槛放在最前面：系统进程（uid < uid_min）在这里就出去了，
-	 * 完全不碰下面的寄存器操作。万一跳转机制有问题，也只影响 App 的
-	 * kill 调用，不会波及 init / system_server 的开机流程。 */
+	/* 三重门控，顺序按代价从低到高：
+	 *   uid —— 系统进程（uid < uid_min）在这里就出去，绝不波及开机流程
+	 *   pid —— 只认我们那一个目标
+	 *   sig —— 只拦 kill -0（探活），别的信号照常走，免得影响正常功能
+	 * 过了这三关才碰寄存器。 */
 	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
 		return 0;
-
-	/* 绝不能在这里用 copy_from_kernel_nofault：
-	 * 它内部走 uaccess/缺页路径，而 kprobe pre_handler 跑在
-	 * preempt 关闭、可能持有任意锁的上下文里。v6.3 就是这么崩的：
-	 * init 在 post-fs-data 阶段大量 kill，一进 handler 就卡死，
-	 * 看门狗复位，连开机动画都出不来。
-	 *
-	 * v6.0 实测 regs[0] = 0xffffffc0b8c53eb0，是内核栈上真实的
-	 * pt_regs，直接读两个字段是安全的。只保留范围检查挡用户态地址。 */
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
 	if ((pid_t)r->regs[0] != protect_pid)
 		return 0;
 	if ((int)r->regs[1] != 0)
 		return 0;
-	this_cpu_write(hit_kind, HIT_KILL);
-	return 0;
-}
 
-static void kill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	if (this_cpu_read(hit_kind) != HIT_KILL)
-		return;
-	regs->regs[0] = (unsigned long)(-ESRCH);
-	this_cpu_write(hit_kind, HIT_NONE);
 	atomic64_inc(&n_kill);
+	instruction_pointer_set(regs, (unsigned long)stub_esrch);
+	return 1;	/* 不单步、不进 post，函数体直接跳过 */
 }
 
 /* tkill(tid, sig) */
 static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	static bool once;
-	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_kill || !uid_is_app())
-		return 0;
-	if (!once) {
-		once = true;
-		pr_debug(DRV ": tkillpre x0=%lx x1=%lx x2=%lx\n",
-			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
-			(unsigned long)regs->regs[2]);
-	}
-	return 0;
-}
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
-static void tkill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	if (this_cpu_read(hit_kind) != HIT_TKILL)
-		return;
-	regs->regs[0] = (unsigned long)(-ESRCH);
-	this_cpu_write(hit_kind, HIT_NONE);
-	atomic64_inc(&n_kill);
+	/* tkill(pid, sig)：参数位置与 kill 相同 */
+	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
+		return 0;
+	if ((unsigned long)r < 0xffff000000000000UL)
+		return 0;
+	if ((pid_t)r->regs[0] != protect_pid)
+		return 0;
+	if ((int)r->regs[1] != 0)
+		return 0;
+
+	atomic64_inc(&n_tkill);
+	instruction_pointer_set(regs, (unsigned long)stub_esrch);
+	return 1;
 }
 
 /* tgkill(tgid, tid, sig)：sig 在 x2 */
 static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	static bool once;
-	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_kill || !uid_is_app())
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
+	/* tgkill(tgid, pid, sig)：pid 在**第二个**位置，sig 在第三个。
+	 * 这里写错一个下标就会拦错进程，所以单独写注释钉住。 */
+	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
 		return 0;
-	if (!once) {
-		once = true;
-		pr_debug(DRV ": tgkillpre x0=%lx x1=%lx x2=%lx x3=%lx\n",
-			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
-			(unsigned long)regs->regs[2], (unsigned long)regs->regs[3]);
-	}
-	return 0;
+	if ((unsigned long)r < 0xffff000000000000UL)
+		return 0;
+	if ((pid_t)r->regs[1] != protect_pid)
+		return 0;
+	if ((int)r->regs[2] != 0)
+		return 0;
+
+	atomic64_inc(&n_tgkill);
+	instruction_pointer_set(regs, (unsigned long)stub_esrch);
+	return 1;
 }
 
-static void tgkill_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	if (this_cpu_read(hit_kind) != HIT_TGKILL)
-		return;
-	regs->regs[0] = (unsigned long)(-ESRCH);
-	this_cpu_write(hit_kind, HIT_NONE);
-	atomic64_inc(&n_kill);
-}
-
-/* sched_getattr(pid, buf, size, flags)：把 pid 改成不存在的，让内核自己回 -ESRCH */
+/* sched_getattr(pid, buf, size, flags)：目标进程的调度属性同样不让读 */
 static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	static bool once;
-	this_cpu_write(hit_kind, HIT_NONE);
-	if (!on_attr || !uid_is_app())
+	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
+
+	/* sched_getattr(pid, uattr, size, flags)：只看第一个参数。
+	 * 这里不需要判 sig —— 读属性本来就没有信号。 */
+	if (!on_attr || protect_pid <= 0 || !r || !uid_is_app())
 		return 0;
-	if (!once) {
-		once = true;
-		pr_debug(DRV ": attrpre x0=%lx x1=%lx x2=%lx\n",
-			(unsigned long)regs->regs[0], (unsigned long)regs->regs[1],
-			(unsigned long)regs->regs[2]);
-	}
-	return 0;
-}
+	if ((unsigned long)r < 0xffff000000000000UL)
+		return 0;
+	if ((pid_t)r->regs[0] != protect_pid)
+		return 0;
 
-
-static void attr_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
-{
-	if (this_cpu_read(hit_kind) != HIT_ATTR)
-		return;
-	if (!regs->regs[0])
-		regs->regs[0] = (unsigned long)(-ESRCH);
-	this_cpu_write(hit_kind, HIT_NONE);
 	atomic64_inc(&n_attr);
+	instruction_pointer_set(regs, (unsigned long)stub_esrch);
+	return 1;
 }
+
 /* ---------- inline hook 的汇编跳板 ---------- */
 /*
  * 关键：进 thunk 时 x0-x7 是原函数还没取走的 syscall 参数，
@@ -1812,7 +1800,14 @@ static noinline long getpid_stub(void *unused)
 
 static int getpid_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	if (!on_getpid_probe || !getpid_probe_uid)
+	/* 三重门控：
+	 *   开关  —— config 里显式打开
+	 *   uid   —— 只对一个 uid 生效，别动全局 getpid
+	 *   protect_pid —— 只有 fs18 真在跑（load.sh 写入了 pid）时才可能触发。
+	 * 最后这条是关键：重启后 fs18 不在，load.sh 会把 protect_pid 写 0，
+	 * 探针就永远不会触发 —— 所以不需要靠 load.sh 去清 on_getpid_probe，
+	 * 也就避免了「安装/开机流程跑 load.sh 把开关清掉、导致根本测不了」。 */
+	if (!on_getpid_probe || !getpid_probe_uid || protect_pid <= 0)
 		return 0;
 	/* 只对指定 uid 生效：其他进程的 getpid 完全不受影响，
 	 * 系统行为和隐藏面都不会被这个探针碰到。 */
@@ -1834,10 +1829,10 @@ static struct kprobe kp_maps = {
 	.post_handler = maps_post,
 };
 static int kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err;
-static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre,   .post_handler = kill_post };
-static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre,  .post_handler = tkill_post };
-static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre, .post_handler = tgkill_post };
-static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre, .post_handler = attr_post };
+static struct kprobe kp_kill   = { .symbol_name = "__arm64_sys_kill",   .pre_handler = kill_pre };
+static struct kprobe kp_tkill  = { .symbol_name = "__arm64_sys_tkill",  .pre_handler = tkill_pre };
+static struct kprobe kp_tgkill = { .symbol_name = "__arm64_sys_tgkill", .pre_handler = tgkill_pre };
+static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .pre_handler = attr_pre };
 
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 
@@ -2042,7 +2037,7 @@ MODULE_LICENSE("GPL");
 
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
-MODULE_VERSION("6.5");
+MODULE_VERSION("6.6");
 
 /* ══════════════════════════════════════════════════════════════════
  * SHADOW PAGE（UXN 双页影子执行）
