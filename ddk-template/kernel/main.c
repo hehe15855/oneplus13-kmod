@@ -1084,7 +1084,11 @@ static void ih_remove(struct ihook *h)
 	 */
 	{
 		u32 *cur = (u32 *)h->target;
-		u32 own_lo = (u32)((unsigned long)h->tramp & 0xffffffffu);
+		/* 补丁里嵌的是 replace（thunk），不是 tramp（跳板）：
+		 *   patch[0] = ldr x16,#8 ; patch[1] = br x16 ; patch[2..3] = replace
+		 * 拿 tramp 去比会永远不相等，导致卸载时永远跳过还原，
+		 * 补丁留在入口指向已释放的 thunk —— 下一次 syscall 直接跳野地址。 */
+		u32 own_lo = (u32)((unsigned long)h->replace & 0xffffffffu);
 
 		if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u && cur[2] == own_lo) {
 			ih_write4(h->target, h->backup);
@@ -1285,6 +1289,28 @@ static int ihook_exit(void)
 
 		if (!h->installed)
 			continue;
+		/* 只在入口还是自己那条补丁时才写回 backup。
+		 * LinYu 这类后装模块会把入口换成它自己的跳转，这时候写回
+		 * 我们记下的原指令，等于把它的补丁踩掉，两个模块一起废。
+		 * 判据与 ih_install 一致：ldr x16,#8 / br x16 / <replace>。 */
+		{
+			u32 *cur = (u32 *)h->target;
+			u32 own_lo = (u32)((unsigned long)h->replace & 0xffffffffu);
+
+			if (cur[0] != 0x58000050u || cur[1] != 0xd61f0200u ||
+			    cur[2] != own_lo) {
+				pr_info(DRV ": ihook %s taken over, skip restore\n", h->sym);
+				h->installed = false;
+				bti_reguard(&h->g_target);
+				bti_reguard(&h->g_tramp);
+				if (h->tramp) {
+					p_set_memory_nx((unsigned long)h->tramp, 1);
+					p_module_memfree(h->tramp);
+					h->tramp = NULL;
+				}
+				continue;
+			}
+		}
 		if (ih_write4(h->target, h->backup)) {
 			safe[0] = 0x58000050u;
 			safe[1] = 0xD61F0200u;
