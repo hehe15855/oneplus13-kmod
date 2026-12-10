@@ -2668,6 +2668,18 @@ module_exit(mymod_exit);
 
 MODULE_LICENSE("GPL");
 
+/* filp_open / kernel_read / filp_close 在 GKI 上被划进 VFS 的内部命名空间。
+ *
+ * 不写这一行，insmod 会报：
+ *   mymod: Unknown symbol filp_open (err -2)
+ *   mymod: module uses symbol (kernel_read) from namespace
+ *          VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver,
+ *          but does not import it.
+ *
+ * 名字是内核里写死的，一个字都不能改（带 NOT_a_driver 那段是上游原话）。
+ * 之前几版能装是因为走本地编译，DDK 的 GKI config 会做这个检查。 */
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+
 MODULE_AUTHOR("local");
 MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
 /* 不写 MODULE_VERSION —— 让 /sys/module/mymod/version 保持为空。
