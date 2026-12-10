@@ -83,16 +83,27 @@ u64 ghost_pte_template(struct mm_struct *mm, unsigned long near)
 	if (!mm || !p_apply_range)
 		return 0;
 
-	/* 从 near 附近找一个可执行的 VMA，取它中间一页的 PTE */
-	mmap_read_lock(mm);
-	for (addr = near & PAGE_MASK; addr > 0x10000; addr -= PAGE_SIZE) {
-		vma = find_vma(mm, addr);
-		if (vma && (vma->vm_flags & VM_EXEC) && vma->vm_file)
-			break;
+	/* 从 near 附近找一个可执行的 VMA，取它中间一页的 PTE。
+	 *
+	 * vma 必须先初始化成 NULL：如果 near 低于 0x10000，for 循环
+	 * 一次都不跑，vma 是栈上的垃圾值，后面 if (!vma) 判不出来。
+	 * 另外循环自然结束时 vma 是最后一次迭代的值，可能非空但不是
+	 * 我们要的 exec VMA —— 所以用 found 标记，别只看 !vma。 */
+	{
+		bool found = false;
+
+		mmap_read_lock(mm);
+		for (addr = near & PAGE_MASK; addr > 0x10000; addr -= PAGE_SIZE) {
+			vma = find_vma(mm, addr);
+			if (vma && (vma->vm_flags & VM_EXEC) && vma->vm_file) {
+				found = true;
+				break;
+			}
+		}
+		mmap_read_unlock(mm);
+		if (!found)
+			return 0;
 	}
-	mmap_read_unlock(mm);
-	if (!vma)
-		return 0;
 
 	/* 只读它的 PTE 值，不改 */
 	if (p_apply_range(mm, addr & PAGE_MASK, PAGE_SIZE, pte_cb, &op))

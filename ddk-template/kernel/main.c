@@ -843,7 +843,11 @@ extern void ih_abort_thunk(void);
 extern void ih_connect_thunk(void);
 
 /* 影子页入口：定义在文件末尾，这里先声明 */
-static int shadow_arm_at(unsigned long va);
+static int  shadow_arm_page(unsigned long va);
+static void shadow_rollback_to(int start);
+/* 已保护的页数。定义在这里是因为 prctl 分支要读它做回滚起点，
+ * 而影子页实现体在文件后半部分。 */
+static int  shadow_npages;
 /* 定义在文件后半部分；prctl 的 MC_SHADOW 分支要用它做总开关 */
 extern bool on_shadow_decl(void);
 static bool on_shadow;
@@ -1717,7 +1721,12 @@ static void hidepro_exit(void)
 #define MC_STATUS   1
 #define MC_SWITCH   2
 #define MC_HIDEPID  3
-#define MC_SHADOW   4   /* 影子页：arg3 = 目标进程的 VA */
+#define MC_SHADOW       4   /* 影子页单页：arg3 = VA（页对齐） */
+#define MC_SHADOW_RANGE 5   /* 影子页区间：arg3 = 起始 VA，arg4 = 页数（1..16） */
+
+/* 多页上限。放这里是因为 prctl 分支要校验页数，而影子页的实现
+ * 在文件后半部分 —— 定义晚于使用就编不过。 */
+#define SHADOW_MAX_PAGES 16
 
 struct mymod_status {
 	u32 ver;
@@ -1867,12 +1876,44 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 	 * 改 do_mem_abort 的代码段，那是一条从没在真机验证过的路径，出错就崩。
 	 * 之前这里不检查开关，任何 App 一个 prctl 就能触发，风险不可控。
 	 * 现在默认关，要 config 里写 on_shadow=1 才放行。 */
-	if (cmd == MC_SHADOW) {
+	if (cmd == MC_SHADOW || cmd == MC_SHADOW_RANGE) {
+		unsigned long n = 1;
+		int i, ok = 0;
+
 		if (!on_shadow)
 			return -EPERM;
 		if (!arg3 || (arg3 & 0xFFF))
 			return -EINVAL;
-		return shadow_arm_at(arg3);
+
+		/* 区间模式：一次报一段连续页（比如整个 .text 段）。
+		 * 上限 SHADOW_MAX_PAGES，超了直接拒，不要按最大装一半
+		 * ——那会让调用方以为整段都保护上了。 */
+		if (cmd == MC_SHADOW_RANGE) {
+			n = (unsigned long)r->regs[3];
+			if (!n || n > SHADOW_MAX_PAGES)
+				return -EINVAL;
+		}
+
+		{
+			int start = shadow_npages;
+
+			for (i = 0; i < (int)n; i++) {
+				int rc = shadow_arm_page(arg3 +
+						(unsigned long)i * PAGE_SIZE);
+
+				if (rc == 0) {
+					ok++;
+					continue;
+				}
+				/* 全有或全无：中间任何一页失败，就把这次调用
+				 * 装上的全部撤掉。部分保护比不保护更危险 ——
+				 * 调用方会以为整段都护住了，实际漏掉的页照样
+				 * 被校验，等于白做还多了崩溃面。 */
+				shadow_rollback_to(start);
+				return rc;
+			}
+		}
+		return ok ? 0 : -EFAULT;
 	}
 
 	/* 其余命令只有 root/system 能走；app 调了直接当非法参数打发，
@@ -2869,21 +2910,26 @@ struct shadow_slot {
 static struct shadow_slot shadow;
 
 /* UXN-DBI 状态：ghost 页 + 重编译结果 */
-static struct ghost_page shadow_gp;
-static struct dbi_page   shadow_dbi;
-static u32              *shadow_orig;      /* 原页的内核缓冲 */
+/* 多页：最多同时保护 16 页（照文章 UXN_HOOK_MAX 的规模）。
+ * 每个槽位各自持有一套 ghost 页 + DBI 状态 + 原页缓冲，
+ * ih_abort_handler 逐个槽位比对地址，第一个命中的生效。
+ * SHADOW_MAX_PAGES 定义在 prctl 常量区（那边先用）。 */
+static struct ghost_page shadow_gp[SHADOW_MAX_PAGES];
+static struct dbi_page   shadow_dbi[SHADOW_MAX_PAGES];
+static u32              *shadow_orig[SHADOW_MAX_PAGES];
+static unsigned long     shadow_va_tab[SHADOW_MAX_PAGES];
 static atomic64_t        shadow_dbi_hits = ATOMIC64_INIT(0);
 static bool              shadow_sym_ready;
 
 /* ── PTE 层：打/清 UXN ── */
-static int shadow_set_uxn(struct vm_area_struct *vma, bool exec)
+static int shadow_set_uxn(struct vm_area_struct *vma, unsigned long va, bool exec)
 {
 	pte_t *ptep = NULL;
 	spinlock_t *ptl;
 	pte_t pte;
 	int ret;
 
-	ret = follow_pte(vma->vm_mm, shadow.va, &ptep, &ptl);
+	ret = follow_pte(vma->vm_mm, va, &ptep, &ptl);
 	if (ret)
 		return ret;
 	pte = ptep_get(ptep);
@@ -2921,37 +2967,6 @@ static int shadow_set_uxn(struct vm_area_struct *vma, bool exec)
 	return 0;
 }
 
-/* ── 备好影子副本 ── */
-static int shadow_prepare(struct mm_struct *mm, unsigned long va)
-{
-	struct vm_area_struct *vma;
-	void *dst;
-
-	dst = (void *)__get_free_page(GFP_KERNEL);
-	if (!dst)
-		return -ENOMEM;
-
-	mmap_read_lock(mm);
-	vma = find_vma(mm, va);
-	if (!vma || !vma->vm_file) {     /* 只支持文件映射的代码页 */
-		mmap_read_unlock(mm);
-		free_page((unsigned long)dst);
-		return -EINVAL;
-	}
-	if (copy_from_user(dst, (void __user *)va, PAGE_SIZE)) {
-		mmap_read_unlock(mm);
-		free_page((unsigned long)dst);
-		return -EFAULT;
-	}
-	shadow.mm = mm;
-	shadow.va = va & PAGE_MASK;
-	shadow.ghost = dst;
-	p_set_memory_x((unsigned long)dst, 1);
-	flush_icache_range((unsigned long)dst, (unsigned long)dst + PAGE_SIZE);
-	mmap_read_unlock(mm);
-	return 0;
-}
-
 /* ── abort handler：返回非 0 = 不执行原 do_mem_abort ── */
 long ih_abort_handler(const struct pt_regs *regs)
 {
@@ -2983,14 +2998,21 @@ long ih_abort_handler(const struct pt_regs *regs)
 	 * 回到 libart 等原库继续执行 —— 这正是旧版缺的那一环。 */
 	{
 		u64 new_pc;
+		int i;
 
-		if (!dbi_translate(&shadow_dbi, addr, &new_pc))
-			return 0;
-		uregs->pc = new_pc;
+		/* 逐槽位找：每个槽位管一页，地址落在谁的区间就交给谁。
+		 * 16 个槽位线性扫一遍，每槽两次比较（区间判断在
+		 * dbi_translate 里），最坏 32 次比较，可忽略。 */
+		for (i = 0; i < shadow_npages; i++) {
+			if (!dbi_translate(&shadow_dbi[i], addr, &new_pc))
+				continue;
+			uregs->pc = new_pc;
+			atomic64_inc(&shadow.hits);
+			atomic64_inc(&shadow_dbi_hits);
+			return 1;       /* 吞掉，不跳原函数 */
+		}
+		return 0;               /* 不是我们保护的页 */
 	}
-	atomic64_inc(&shadow.hits);
-	atomic64_inc(&shadow_dbi_hits);
-	return 1;                               /* 吞掉，不跳原函数 */
 }
 
 /* ── 装配 ── */
@@ -3001,22 +3023,73 @@ static struct ihook ih_abort;
  * 为什么不能用 insmod 时的 current->mm：那时 current 是 ksud，
  * 它马上退出，那个 mm 立刻失效。影子页必须由**使用者进程自己**发起，
  * 那一刻 current 才是真正要保护的那个进程。 */
-static int shadow_arm_at(unsigned long va)
+/* 释放一个槽位：还原 UXN → 释放 ghost → 释放原页缓冲。
+ * 调用方负责把 shadow_npages 减下去。 */
+static void shadow_free_slot(int slot)
+{
+	struct mm_struct *mm = shadow_gp[slot].mm;
+	struct vm_area_struct *vma;
+
+	if (mm) {
+		mmap_read_lock(mm);
+		vma = find_vma(mm, shadow_va_tab[slot]);
+		if (vma)
+			shadow_set_uxn(vma, shadow_va_tab[slot], true);
+		mmap_read_unlock(mm);
+	}
+	if (shadow_gp[slot].installed)
+		ghost_free(&shadow_gp[slot]);
+	if (shadow_orig[slot]) {
+		kfree(shadow_orig[slot]);
+		shadow_orig[slot] = NULL;
+	}
+	memset(&shadow_dbi[slot], 0, sizeof(shadow_dbi[slot]));
+	shadow_va_tab[slot] = 0;
+}
+
+/* 区间装页失败时回滚到 start：全有或全无。
+ * 部分保护比不保护更危险 —— 调用方会以为整段都护住了，
+ * 实际漏掉的页照样被校验。 */
+static void shadow_rollback_to(int start)
+{
+	while (shadow_npages > start)
+		shadow_free_slot(--shadow_npages);
+
+	if (!shadow_npages && shadow.armed) {
+		ih_remove(&ih_abort);
+		shadow.armed = false;
+	}
+}
+
+static int shadow_arm_page(unsigned long va)
 {
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 	unsigned long page;
 	u64 tpl;
-	int ret;
+	int ret, slot;
 
-	if (shadow.armed)
-		return -EBUSY;
+	if (shadow_npages >= SHADOW_MAX_PAGES)
+		return -ENOSPC;
 	if (!va || (va & ~PAGE_MASK))
 		return -EINVAL;
+
+	page = va & PAGE_MASK;
+
+	/* 已经在保护表里就直接返回，重复 arm 不报错 */
+	{
+		int i;
+
+		for (i = 0; i < shadow_npages; i++)
+			if (shadow_va_tab[i] == page)
+				return 0;
+	}
 
 	mm = current->mm;
 	if (!mm)
 		return -ESRCH;
+
+	slot = shadow_npages;
 
 	/* ── UXN-DBI 装配 ──
 	 *
@@ -3054,58 +3127,64 @@ static int shadow_arm_at(unsigned long va)
 		return -EINVAL;
 	}
 
-	ret = ghost_alloc(current, page, 0x20000000UL, tpl, 0, &shadow_gp);
+	/* order=3 → 8 个连续页 = 32KB。
+	 *
+	 * 必须给够：DBI 最坏情况会把 1024 条原指令展开成 6144 条
+	 * （ADRP→4×MOVZ/MOVK 这类），也就是 24KB = 6 页。之前传 order=0
+	 * 只给 4KB，而 emit() 按 ghost_cap=6144 条放行，会直接写穿到
+	 * 相邻内核内存 —— 这是内存破坏级 bug，不是性能问题。 */
+	ret = ghost_alloc(current, page, 0x20000000UL, tpl, 3, &shadow_gp[slot]);
 	if (ret) {
 		pr_err(DRV ": shadow: ghost_alloc failed %d\n", ret);
 		return ret;
 	}
 
-	shadow_orig = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!shadow_orig) {
-		ghost_free(&shadow_gp);
+	shadow_orig[slot] = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!shadow_orig[slot]) {
+		ghost_free(&shadow_gp[slot]);
 		return -ENOMEM;
 	}
-	if (copy_from_user(shadow_orig, (void __user *)page, PAGE_SIZE)) {
-		kfree(shadow_orig);
-		shadow_orig = NULL;
-		ghost_free(&shadow_gp);
+	if (copy_from_user(shadow_orig[slot], (void __user *)page, PAGE_SIZE)) {
+		kfree(shadow_orig[slot]);
+		shadow_orig[slot] = NULL;
+		ghost_free(&shadow_gp[slot]);
 		return -EFAULT;
 	}
 
-	memset(&shadow_dbi, 0, sizeof(shadow_dbi));
-	shadow_dbi.target_page = page;
-	shadow_dbi.ghost_page  = shadow_gp.uva;      /* 用户态执行地址 */
-	shadow_dbi.orig        = shadow_orig;
-	shadow_dbi.ghost       = (u32 *)shadow_gp.kva;  /* 内核侧写入口 */
-	shadow_dbi.ghost_cap   = DBI_GHOST_MAX_INSNS;
+	memset(&shadow_dbi[slot], 0, sizeof(shadow_dbi[slot]));
+	shadow_dbi[slot].target_page = page;
+	shadow_dbi[slot].ghost_page  = shadow_gp[slot].uva;      /* 用户态执行地址 */
+	shadow_dbi[slot].orig        = shadow_orig[slot];
+	shadow_dbi[slot].ghost       = (u32 *)shadow_gp[slot].kva;  /* 内核侧写入口 */
+	/* 8 页 = 32768 字节 = 8192 条指令的实际容量。
+	 * 上限仍设 DBI_GHOST_MAX_INSNS(6144)，留 2 页余量。 */
+	shadow_dbi[slot].ghost_cap   = DBI_GHOST_MAX_INSNS;
 
-	ret = dbi_recompile(&shadow_dbi);
+	ret = dbi_recompile(&shadow_dbi[slot]);
 	if (ret) {
 		pr_err(DRV ": shadow: dbi_recompile failed %d\n", ret);
-		kfree(shadow_orig);
-		shadow_orig = NULL;
-		ghost_free(&shadow_gp);
+		kfree(shadow_orig[slot]);
+		shadow_orig[slot] = NULL;
+		ghost_free(&shadow_gp[slot]);
 		return ret;
 	}
-	dbi_report(&shadow_dbi, "arm");
+	dbi_report(&shadow_dbi[slot], "arm");
 
 	/* 原页打 UXN：只翻一个 bit，字节不动 */
 	mmap_read_lock(mm);
 	vma = find_vma(mm, page);
 	if (!vma) {
 		mmap_read_unlock(mm);
-		kfree(shadow_orig);
-		shadow_orig = NULL;
-		ghost_free(&shadow_gp);
+		kfree(shadow_orig[slot]);
+		shadow_orig[slot] = NULL;
+		ghost_free(&shadow_gp[slot]);
 		return -EFAULT;
 	}
-	shadow.va = page;
-	shadow.ghost = (void *)shadow_gp.uva;
-	if (shadow_set_uxn(vma, false)) {
+	if (shadow_set_uxn(vma, page, false)) {
 		mmap_read_unlock(mm);
-		kfree(shadow_orig);
-		shadow_orig = NULL;
-		ghost_free(&shadow_gp);
+		kfree(shadow_orig[slot]);
+		shadow_orig[slot] = NULL;
+		ghost_free(&shadow_gp[slot]);
 		return -EFAULT;
 	}
 	mmap_read_unlock(mm);
@@ -3129,13 +3208,30 @@ static int shadow_arm_at(unsigned long va)
 		return -ENOSYS;
 	}
 
-	if (ih_install(&ih_abort, &ih_abort_ptr, "do_mem_abort",
-		       (void *)ih_abort_thunk)) {
-		pr_err(DRV ": shadow: hook do_mem_abort failed\n");
-		return -EIO;
+	/* do_mem_abort 只装一次：所有槽位共用同一个 hook，
+	 * 靠 handler 里的地址比对分派到各自的 ghost 页。 */
+	if (!shadow.armed) {
+		if (ih_install(&ih_abort, &ih_abort_ptr, "do_mem_abort",
+			       (void *)ih_abort_thunk)) {
+			pr_err(DRV ": shadow: hook do_mem_abort failed\n");
+			/* 把刚装好的这一页也撤回 */
+			mmap_read_lock(mm);
+			vma = find_vma(mm, page);
+			if (vma)
+				shadow_set_uxn(vma, page, true);
+			mmap_read_unlock(mm);
+			kfree(shadow_orig[slot]);
+			shadow_orig[slot] = NULL;
+			ghost_free(&shadow_gp[slot]);
+			return -EIO;
+		}
+		shadow.armed = true;
 	}
-	shadow.armed = true;
-	pr_debug(DRV ": shadow armed va=0x%lx ghost=%px\n", shadow.va, shadow.ghost);
+
+	shadow_va_tab[slot] = page;
+	shadow_npages = slot + 1;
+	pr_debug(DRV ": shadow armed slot=%d va=0x%lx ghost=0x%lx total=%d\n",
+		 slot, page, shadow_gp[slot].uva, shadow_npages);
 	return 0;
 }
 
@@ -3144,35 +3240,36 @@ static void shadow_disarm(void)
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 
-	if (!shadow.armed)
+	int i;
+
+	if (!shadow_npages)
 		return;
 	ih_remove(&ih_abort);
 
-	/* ghost 页的释放必须走 ghost_free：
+	/* 逐槽位拆：每页都要先还原 UXN，再走 ghost_free。
+	 *
+	 * ghost 页的释放必须走 ghost_free：
 	 *   1. 它装的是 PTE（不是普通的 __get_free_page 直接映射），
 	 *      要先清 PTE 再还物理页
 	 *   2. 清完之后必须 IPI 广播 I-cache —— 否则某个 CPU 还缓存着
 	 *      ghost 的指令行，页被回收重用后可能取到垃圾指令直接崩
 	 * 这条就是文章里「Ghost 物理页 UAF」那个坑的修法，别退化成 free_page。 */
-	if (shadow_gp.installed)
-		ghost_free(&shadow_gp);
-	if (shadow_orig) {
-		kfree(shadow_orig);
-		shadow_orig = NULL;
-	}
-	shadow.ghost = NULL;
-	memset(&shadow_dbi, 0, sizeof(shadow_dbi));
-	mm = current->mm;
-	if (mm) {
-		mmap_read_lock(mm);
-		vma = find_vma(mm, shadow.va);
-		if (vma)
-			shadow_set_uxn(vma, true);
-		mmap_read_unlock(mm);
-	}
+	/* 必须用 shadow_gp[i].mm，不能用 current->mm。
+	 *
+	 * shadow_disarm 是 mymod_exit 调的，那时的 current 是 rmmod/ksud
+	 * 进程，它的 mm 跟被保护的那个 App 根本不是一个。拿 current->mm
+	 * 去 find_vma 同一串 VA，找到的可能是完全无关的 VMA —— 然后
+	 * shadow_set_uxn 会把别人一页的 UXN 设回去，等于随手改坏一个
+	 * 陌生进程的代码页权限。
+	 *
+	 * shadow_gp[i].mm 是 ghost_alloc 里 get_task_mm 拿的，带引用计数，
+	 * 活到 ghost_free 才 mmput，用它才安全。这段逻辑在
+	 * shadow_free_slot 里，两边共用。 */
+	while (shadow_npages > 0)
+		shadow_free_slot(--shadow_npages);
 	shadow.armed = false;
-	pr_debug(DRV ": shadow disarmed hits=%lld\n",
-		(long long)atomic64_read(&shadow.hits));
+	pr_debug(DRV ": shadow all disarmed hits=%lld\n",
+		 (long long)atomic64_read(&shadow.hits));
 }
 
 /*
