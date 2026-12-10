@@ -1,0 +1,1 @@
+savedcmd_../kmod-ci/ddk-template/kernel/mymod.ko := ld.lld -r -EL  -maarch64elf -z norelro --compress-debug-sections=zstd -z noexecstack --build-id=sha1  -T scripts/module.lds -o ../kmod-ci/ddk-template/kernel/mymod.ko ../kmod-ci/ddk-template/kernel/mymod.o ../kmod-ci/ddk-template/kernel/mymod.mod.o;  make -f ./arch/arm64/Makefile.postlink ../kmod-ci/ddk-template/kernel/mymod.ko

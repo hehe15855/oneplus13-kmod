@@ -1,0 +1,94 @@
+/* ============================================================
+ * 待启用代码 —— 不进编译（文件名故意用 .txt）
+ *
+ * 这些函数从 main.c 移出，因为当前版本没有任何调用者（真死代码），
+ * 编进去只白占体积。但它们代表的功能还没做完，原文保留在这里，
+ * 要做的时候直接搬回 main.c，不必重写。
+ *
+ * 移出时间：2026-12-09（v7.4 起）
+ * 原始出处：v7.3 的 main.c
+ *
+ * ------------------------------------------------------------
+ * 1. ih_prctl_handler —— 幽灵页的 prctl 入口
+ *
+ *    功能：让目标进程通过 prctl 报出自己的虚拟地址，内核侧把那块页换成
+ *    影子页，于是读这段内存的人看到的是另一份内容。
+ *
+ *    现状：缺用户态那一半（没有 MC_SHADOW 命令的实现方），on_shadow=0，
+ *    从未启用。要做时还需：定 prctl 命令号、写用户态触发、init 里注册。
+ *
+ * ------------------------------------------------------------
+ * 2. ih_filldir_handler —— /proc/PID 目录项过滤
+ *
+ *    功能：读 /proc/<pid>/ 时把指定目录项从返回结果里摘掉。
+ *
+ *    现状：on_hidepro=0。曾开过一次，卡在开机 post-fs-data（kern_path 抢锁），
+ *    所以默认关。要做时先解决：开机早期不能走 kern_path。
+ * ============================================================ */
+long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	int cmd;
+	unsigned long arg3;
+
+	if (!r)
+		return 0;
+	if ((int)r->regs[0] != MYMOD_MAGIC)
+		return 0;
+	cmd = (int)r->regs[1];
+	arg3 = (unsigned long)r->regs[2];
+
+	/* 影子页：只保护调用者自己的页，不碰任何全局状态，
+	 * 所以这一条对 App 开放（App 才能给自己上影子页）。 */
+	if (cmd == MC_SHADOW) {
+		if (!arg3 || (arg3 & 0xFFF))
+			return -EINVAL;
+		return shadow_arm_at(arg3);
+	}
+
+	/* 其余命令只有 root/system 能走；app 调了直接当非法参数打发，
+	 * 否则任何应用都能 MC_SWITCH 把隐藏关掉 */
+	if (uid_is_app())
+		return -EPERM;
+
+	switch (cmd) {
+	case MC_STATUS:
+		return m_status(arg3);
+	case MC_SWITCH:
+		return m_switch(arg3);
+	case MC_HIDEPID:
+		{
+			unsigned long fl;
+			long ret = 0;
+
+			if ((long)arg3 <= 0)
+				return -EINVAL;
+			spin_lock_irqsave(&hide_lock, fl);
+			if (hide_pid_cnt >= HIDE_MAX)
+				ret = -ENOSPC;
+			else
+				hide_pids[hide_pid_cnt++] = (pid_t)arg3;
+			spin_unlock_irqrestore(&hide_lock, fl);
+			return ret;
+		}
+	default:
+		return -EINVAL;
+	}
+}
+long __maybe_unused ih_filldir_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+	const char *name;
+	int namlen;
+
+	if (!on_hide_proc || !r || !uid_is_app())
+		return 0;
+	name = (const char *)r->regs[1];
+	namlen = (int)r->regs[2];
+	if (!name || namlen <= 0)
+		return 0;
+	if (!name_is_hidden(name, namlen))
+		return 0;
+	atomic64_inc(&n_hidepro);
+	return 1;
+}

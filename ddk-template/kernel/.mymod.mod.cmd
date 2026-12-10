@@ -1,0 +1,1 @@
+savedcmd_../kmod-ci/ddk-template/kernel/mymod.mod := printf '%s\n'   main.o shadow_dbi.o shadow_ghost.o | awk '!x[$$0]++ { print("../kmod-ci/ddk-template/kernel/"$$0) }' > ../kmod-ci/ddk-template/kernel/mymod.mod

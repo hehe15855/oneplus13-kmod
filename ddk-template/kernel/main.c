@@ -41,6 +41,8 @@
 #include <linux/socket.h>
 #include <linux/uaccess.h>
 #include <linux/path.h>
+#include "shadow_dbi.h"
+#include "shadow_ghost.h"
 
 #define DRV "mymod"
 
@@ -842,6 +844,9 @@ extern void ih_connect_thunk(void);
 
 /* 影子页入口：定义在文件末尾，这里先声明 */
 static int shadow_arm_at(unsigned long va);
+/* 定义在文件后半部分；prctl 的 MC_SHADOW 分支要用它做总开关 */
+extern bool on_shadow_decl(void);
+static bool on_shadow;
 static void shadow_disarm(void);
 
 /*
@@ -1856,8 +1861,15 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 	arg3 = (unsigned long)r->regs[2];
 
 	/* 影子页：只保护调用者自己的页，不碰任何全局状态，
-	 * 所以这一条对 App 开放（App 才能给自己上影子页）。 */
+	 * 所以这一条对 App 开放（App 才能给自己上影子页）。
+	 *
+	 * 但必须受 on_shadow 管：shadow_arm_at 会通过 aarch64_insn_patch_text
+	 * 改 do_mem_abort 的代码段，那是一条从没在真机验证过的路径，出错就崩。
+	 * 之前这里不检查开关，任何 App 一个 prctl 就能触发，风险不可控。
+	 * 现在默认关，要 config 里写 on_shadow=1 才放行。 */
 	if (cmd == MC_SHADOW) {
+		if (!on_shadow)
+			return -EPERM;
 		if (!arg3 || (arg3 & 0xFFF))
 			return -EINVAL;
 		return shadow_arm_at(arg3);
@@ -2844,6 +2856,13 @@ struct shadow_slot {
 };
 static struct shadow_slot shadow;
 
+/* UXN-DBI 状态：ghost 页 + 重编译结果 */
+static struct ghost_page shadow_gp;
+static struct dbi_page   shadow_dbi;
+static u32              *shadow_orig;      /* 原页的内核缓冲 */
+static atomic64_t        shadow_dbi_hits = ATOMIC64_INIT(0);
+static bool              shadow_sym_ready;
+
 /* ── PTE 层：打/清 UXN ── */
 static int shadow_set_uxn(struct vm_area_struct *vma, bool exec)
 {
@@ -2934,11 +2953,24 @@ long ih_abort_handler(const struct pt_regs *regs)
 	ec = (esr >> 26) & 0x3fu;
 	if (ec != SHADOW_EC_IABT_LOWER)         /* 只要 EL0 取指异常 */
 		return 0;
-	if (addr < shadow.va || addr >= shadow.va + PAGE_SIZE)
-		return 0;
+	/* 用 DBI 的 offset_map 换算，不是简单的线性偏移。
+	 *
+	 * 原因是重编译会改变指令条数：一条 ADRP 可能展成 4 条 MOVZ/MOVK，
+	 * 所以 ghost 里的第 k 条指令，不等于 target 页的第 k 条。
+	 * offset_map 记录的就是 target[i] → ghost[offset_map[i]]。
+	 *
+	 * 跳过去之后执行流会在 ghost 页里正常跑：页内跳转都被改写成指向
+	 * ghost 对应位置，跑出页边界的跳转按原目标重算偏移，所以能自然
+	 * 回到 libart 等原库继续执行 —— 这正是旧版缺的那一环。 */
+	{
+		u64 new_pc;
 
-	uregs->pc = (unsigned long)shadow.ghost + (addr - shadow.va);
+		if (!dbi_translate(&shadow_dbi, addr, &new_pc))
+			return 0;
+		uregs->pc = new_pc;
+	}
 	atomic64_inc(&shadow.hits);
+	atomic64_inc(&shadow_dbi_hits);
 	return 1;                               /* 吞掉，不跳原函数 */
 }
 
@@ -2954,6 +2986,8 @@ static int shadow_arm_at(unsigned long va)
 {
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
+	unsigned long page;
+	u64 tpl;
 	int ret;
 
 	if (shadow.armed)
@@ -2965,14 +2999,94 @@ static int shadow_arm_at(unsigned long va)
 	if (!mm)
 		return -ESRCH;
 
-	ret = shadow_prepare(mm, va);
-	if (ret)
-		return ret;
+	/* ── UXN-DBI 装配 ──
+	 *
+	 * 和旧版的区别：旧版把整页拷到 module_alloc 出来的页里，执行流
+	 * 跑进拷贝页就再也回不来（跑到页尾是未映射内存）。现在改成：
+	 *
+	 *   1. 从邻近可执行 VMA 抓一页 PTE 当模板（cache/shareability 要一致）
+	 *   2. ghost_alloc 在目标进程页表里插 PTE —— 不产生 VMA，maps 零痕迹
+	 *   3. 读原页 + DBI 重编译：所有 PC-relative 指令改写成在 ghost 也成立
+	 *   4. 原页打 UXN —— 字节一个不动，检测方读到的还是原值
+	 *   5. 装 do_mem_abort hook，fault 时按 offset_map 跳到 ghost 对应位置
+	 */
+	page = va & PAGE_MASK;
 
+	/* ghost 层的两个符号 GKI 都没导出（__ksymtab 计数 0），必须动态取：
+	 *   apply_to_page_range —— 往目标进程页表里插 PTE
+	 *   virt_to_phys        —— 把 __get_free_pages 拿到的内核地址换成物理地址
+	 * 不注入这两个指针，ghost_alloc 会一直返回 -EINVAL。 */
+	if (!shadow_sym_ready) {
+		void *p1 = (void *)my_lookup_name("apply_to_page_range");
+		void *p2 = (void *)my_lookup_name("virt_to_phys");
+
+		if (!p1 || !p2) {
+			pr_err(DRV ": shadow: apply_to_page_range=%p virt_to_phys=%p\n",
+			       p1, p2);
+			return -ENOSYS;
+		}
+		ghost_set_symbols(p1, p2);
+		shadow_sym_ready = true;
+	}
+
+	tpl = ghost_pte_template(mm, page);
+	if (!tpl) {
+		pr_err(DRV ": shadow: no PTE template near 0x%lx\n", page);
+		return -EINVAL;
+	}
+
+	ret = ghost_alloc(current, page, 0x20000000UL, tpl, 0, &shadow_gp);
+	if (ret) {
+		pr_err(DRV ": shadow: ghost_alloc failed %d\n", ret);
+		return ret;
+	}
+
+	shadow_orig = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!shadow_orig) {
+		ghost_free(&shadow_gp);
+		return -ENOMEM;
+	}
+	if (copy_from_user(shadow_orig, (void __user *)page, PAGE_SIZE)) {
+		kfree(shadow_orig);
+		shadow_orig = NULL;
+		ghost_free(&shadow_gp);
+		return -EFAULT;
+	}
+
+	memset(&shadow_dbi, 0, sizeof(shadow_dbi));
+	shadow_dbi.target_page = page;
+	shadow_dbi.ghost_page  = shadow_gp.uva;      /* 用户态执行地址 */
+	shadow_dbi.orig        = shadow_orig;
+	shadow_dbi.ghost       = (u32 *)shadow_gp.kva;  /* 内核侧写入口 */
+	shadow_dbi.ghost_cap   = DBI_GHOST_MAX_INSNS;
+
+	ret = dbi_recompile(&shadow_dbi);
+	if (ret) {
+		pr_err(DRV ": shadow: dbi_recompile failed %d\n", ret);
+		kfree(shadow_orig);
+		shadow_orig = NULL;
+		ghost_free(&shadow_gp);
+		return ret;
+	}
+	dbi_report(&shadow_dbi, "arm");
+
+	/* 原页打 UXN：只翻一个 bit，字节不动 */
 	mmap_read_lock(mm);
-	vma = find_vma(mm, shadow.va);
-	if (!vma || shadow_set_uxn(vma, false)) {
+	vma = find_vma(mm, page);
+	if (!vma) {
 		mmap_read_unlock(mm);
+		kfree(shadow_orig);
+		shadow_orig = NULL;
+		ghost_free(&shadow_gp);
+		return -EFAULT;
+	}
+	shadow.va = page;
+	shadow.ghost = (void *)shadow_gp.uva;
+	if (shadow_set_uxn(vma, false)) {
+		mmap_read_unlock(mm);
+		kfree(shadow_orig);
+		shadow_orig = NULL;
+		ghost_free(&shadow_gp);
 		return -EFAULT;
 	}
 	mmap_read_unlock(mm);
@@ -3014,11 +3128,21 @@ static void shadow_disarm(void)
 	if (!shadow.armed)
 		return;
 	ih_remove(&ih_abort);
-	if (shadow.ghost) {
-		p_set_memory_nx((unsigned long)shadow.ghost, 1);
-		free_page((unsigned long)shadow.ghost);
-		shadow.ghost = NULL;
+
+	/* ghost 页的释放必须走 ghost_free：
+	 *   1. 它装的是 PTE（不是普通的 __get_free_page 直接映射），
+	 *      要先清 PTE 再还物理页
+	 *   2. 清完之后必须 IPI 广播 I-cache —— 否则某个 CPU 还缓存着
+	 *      ghost 的指令行，页被回收重用后可能取到垃圾指令直接崩
+	 * 这条就是文章里「Ghost 物理页 UAF」那个坑的修法，别退化成 free_page。 */
+	if (shadow_gp.installed)
+		ghost_free(&shadow_gp);
+	if (shadow_orig) {
+		kfree(shadow_orig);
+		shadow_orig = NULL;
 	}
+	shadow.ghost = NULL;
+	memset(&shadow_dbi, 0, sizeof(shadow_dbi));
 	mm = current->mm;
 	if (mm) {
 		mmap_read_lock(mm);
