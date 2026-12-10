@@ -1075,8 +1075,24 @@ static void ih_remove(struct ihook *h)
 	if (!h || !h->target || !h->tramp)
 		return;
 
-	/* 1. 先把原 4 条指令写回去，之后就不会再有人跳进跳板 */
-	ih_write4(h->target, h->backup);
+	/* 1. 只在入口还挂着我们自己那条补丁时才写回原指令。
+	 *
+	 * LinYu 这类后装模块会把前 16 字节换成它自己的跳转。这时候再无条件
+	 * 写回我们的 backup，等于把它的补丁踩掉 —— 两个模块一起废。
+	 *
+	 * 判据：补丁前两条是 ldr x16,#8 / br x16，第三条四字是我们的跳板地址。
+	 */
+	{
+		u32 *cur = (u32 *)h->target;
+		u32 own_lo = (u32)((unsigned long)h->tramp & 0xffffffffu);
+
+		if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u && cur[2] == own_lo) {
+			ih_write4(h->target, h->backup);
+		} else {
+			pr_info(DRV ": ihook at %px: taken over by others, skip restore\n",
+				h->target);
+		}
+	}
 
 	/* 2. 恢复 BTI guarded 属性 */
 	bti_reguard(&h->g_target);
@@ -1968,14 +1984,22 @@ static int __init mymod_init(void)
 				crit_fail++;
 		}
 	} else {
-		if ((kp_kill_err = arm(&kp_kill)))
-			crit_fail++;
-		if ((kp_tkill_err = arm(&kp_tkill)))
-			crit_fail++;
-		if ((kp_tgkill_err = arm(&kp_tgkill)))
-			crit_fail++;
-		if ((kp_attr_err = arm(&kp_attr)))
-			crit_fail++;
+		/* 开关关了就别注册 —— 和下面 on_status / on_tcp 那些一个道理：
+		 * 挂上去但 handler 直接 return 0，功能一样，可 kprobe 本身会出现在
+		 * debugfs 的 kprobes/list 里。更关键的是：不注册就完全不会和第
+		 * 三方模块抢同一个入口。 */
+		if (on_kill) {
+			if ((kp_kill_err = arm(&kp_kill)))
+				crit_fail++;
+			if ((kp_tkill_err = arm(&kp_tkill)))
+				crit_fail++;
+			if ((kp_tgkill_err = arm(&kp_tgkill)))
+				crit_fail++;
+		}
+		if (on_attr) {
+			if ((kp_attr_err = arm(&kp_attr)))
+				crit_fail++;
+		}
 	}
 
 	if (crit_fail >= 4) {
@@ -2307,7 +2331,7 @@ static int shadow_set_uxn(struct vm_area_struct *vma, bool exec)
 	pte_t pte;
 	int ret;
 
-	ret = follow_pte(vma, shadow.va, &ptep, &ptl);
+	ret = follow_pte(vma->vm_mm, shadow.va, &ptep, &ptl);
 	if (ret)
 		return ret;
 	pte = ptep_get(ptep);
