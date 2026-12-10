@@ -730,17 +730,12 @@ __asm__(
  */
 static bool on_ihook;
 
-/* kobject_del 之后要记住原来的父节点，exit 时按它加回去。
- *
- * 为什么必须自己摘 /sys/module/mymod：
+/* 为什么必须自己摘 /sys/module/mymod：
  *   SUSFS 的 hide_modules 只处理 /proc/modules 和 /proc/kallsyms，
- *   /sys/module 这一层它管不住（实测 /sys/module rules=2 failed=3）。
- *   fgetpriority / kernelsu 都是靠 kobject_del 自己摘的。
- *
- * 代价：exit 里 kobject_add 会触发一条 sysfs WARNING、置 taint bit 9，
- *   但那要 root + 过 dmesg_restrict 才能看到；而 /sys/module/<名字>
- *   是任何 App 一条 ls 就能看到。两害相权，留 WARN。 */
-static struct kobject *mymod_parent_backup;
+ *   /sys/module 这一层它管不住（实测它自报 /sys/module rules=2 failed=3，
+ *   落空的正是 mymod 和 susfs_guard_lkm）。fgetpriority / kernelsu 都是
+ *   靠 kobject_del 自己摘的。
+ * 摘掉之后不需要再 add 回来 —— 见 exit 里的说明。 */
 
 
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
@@ -2272,9 +2267,18 @@ static int __init mymod_init(void)
 	 * 不新增任何 /proc 或 /sys 节点。 */
 	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
-	/* 自己把 /sys/module/mymod 摘掉。SUSFS 不管这一层，不摘就露着。 */
-	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
-	kobject_del(&THIS_MODULE->mkobj.kobj);
+	/* 自己把 /sys/module/mymod 摘掉。
+	 *
+	 * 先看它在不在 sysfs 里：SUSFS 的 hide_modules 也管这一层（虽然实测
+	 * 它自己报 /sys/module rules=2 failed=3，也就是没做成）。如果哪天那边
+	 * 修好了，我们不重复摘同一个 kobject —— 重复摘会让 exit 时把备份的
+	 * parent 加回一个已经不在树上的节点，那才是真冲突。
+	 * state_in_sysfs 是内核自己维护的真话，比猜谁先谁后可靠。 */
+	if (THIS_MODULE->mkobj.kobj.state_in_sysfs) {
+		kobject_del(&THIS_MODULE->mkobj.kobj);
+	} else if (log_hits) {
+		pr_debug(DRV ": /sys/module already taken down by others, skip\n");
+	}
 
 	/* 让位清单：有谁被别的模块占了入口。用户态（load.sh → 面板）读这一行。 */
 	pr_info("mymod handover: %s\n", ho_skipped[0] ? ho_skipped : "none");
@@ -2305,10 +2309,22 @@ static void __exit mymod_exit(void)
 	/* 内核的 mod_sysfs_teardown 还要操作这个 kobject，必须加回去。
 	 * 这一下会报一条 sysfs WARNING —— 只在卸载时出现，panic_on_warn=0
 	 * 不影响运行，fgetpriority 一直如此。 */
-	if (mymod_parent_backup)
-		if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup,
-				"%s", THIS_MODULE->name))
-			pr_err(DRV ": kobject_add failed on exit (sysfs not restored)\n");
+	/* 刻意【不】把 kobject 加回去。
+	 *
+	 * 早先这里有 kobject_add，理由是"内核的 mod_sysfs_teardown 还要操作
+	 * 这个 kobject"。查了源码，那个理由是错的：
+	 *
+	 *   mod_sysfs_teardown -> kobject_del(&mod->mkobj.kobj)
+	 *                      -> kobject_put(&mod->mkobj.kobj)
+	 *
+	 *   kobject_del 走 sysfs_remove_dir，里面是 if (kn) { ... }，对已经
+	 *   摘掉的 kobject 是空操作；kobject_put 只是减引用。
+	 *
+	 * 所以加回去并不能让 teardown 更安全，反而在 kobject_add 时让 sysfs
+	 * 发现 attribute group 的状态对不上，每次卸载刷一条 WARNING、把
+	 * taint bit 9 置脏 —— 而 tainted 是任何 App 一条 cat 就能读的。
+	 *
+	 * 现在：init 摘掉，卸载交给 teardown 空操作收尾，全程无 WARN。 */
 
 	shadow_disarm();
 
