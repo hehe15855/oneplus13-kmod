@@ -730,6 +730,18 @@ __asm__(
  */
 static bool on_ihook;
 
+/* kobject_del 之后要记住原来的父节点，exit 时按它加回去。
+ *
+ * 为什么必须自己摘 /sys/module/mymod：
+ *   SUSFS 的 hide_modules 只处理 /proc/modules 和 /proc/kallsyms，
+ *   /sys/module 这一层它管不住（实测 /sys/module rules=2 failed=3）。
+ *   fgetpriority / kernelsu 都是靠 kobject_del 自己摘的。
+ *
+ * 代价：exit 里 kobject_add 会触发一条 sysfs WARNING、置 taint bit 9，
+ *   但那要 root + 过 dmesg_restrict 才能看到；而 /sys/module/<名字>
+ *   是任何 App 一条 ls 就能看到。两害相权，留 WARN。 */
+static struct kobject *mymod_parent_backup;
+
 
 typedef int (*ih_patch_arr_fn)(void *addrs[], u32 insns[], int cnt);
 static ih_patch_arr_fn ih_patch_arr;
@@ -1799,6 +1811,12 @@ static bool name_is_hidden(const char *name, int namlen)
 	struct task_struct *t;
 	bool hit = false;
 
+	/* 隐藏机制自己也是破绽：SUSFS 的 /proc/susfs_hide_modules 权限 777，
+	 * 任何 App 读一下就知道"有哪些模块被藏了"。名字比 buf 长，所以直接
+	 * 比对 name 指针，不经过 buf。 */
+	if (namlen == 18 && !memcmp(name, "susfs_hide_modules", 18))
+		return true;
+
 	if (namlen <= 0 || namlen >= (int)sizeof(buf))
 		return false;
 	memcpy(buf, name, namlen);
@@ -2254,6 +2272,10 @@ static int __init mymod_init(void)
 	 * 不新增任何 /proc 或 /sys 节点。 */
 	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
+	/* 自己把 /sys/module/mymod 摘掉。SUSFS 不管这一层，不摘就露着。 */
+	mymod_parent_backup = THIS_MODULE->mkobj.kobj.parent;
+	kobject_del(&THIS_MODULE->mkobj.kobj);
+
 	/* 让位清单：有谁被别的模块占了入口。用户态（load.sh → 面板）读这一行。 */
 	pr_info("mymod handover: %s\n", ho_skipped[0] ? ho_skipped : "none");
 
@@ -2279,6 +2301,14 @@ static void __exit mymod_exit(void)
 		cancel_delayed_work_sync(&ho_watch);
 		ho_watch_on = false;
 	}
+
+	/* 内核的 mod_sysfs_teardown 还要操作这个 kobject，必须加回去。
+	 * 这一下会报一条 sysfs WARNING —— 只在卸载时出现，panic_on_warn=0
+	 * 不影响运行，fgetpriority 一直如此。 */
+	if (mymod_parent_backup)
+		if (kobject_add(&THIS_MODULE->mkobj.kobj, mymod_parent_backup,
+				"%s", THIS_MODULE->name))
+			pr_err(DRV ": kobject_add failed on exit (sysfs not restored)\n");
 
 	shadow_disarm();
 
