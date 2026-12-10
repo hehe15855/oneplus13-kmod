@@ -2009,6 +2009,115 @@ static struct kretprobe kr_comm = {
 	.maxactive = 64,
 };
 
+/* ---------- 4c. wchan / stat 状态：抹掉"被调试"的痕迹 ---------- */
+/*
+ * kpm-panda-hide 列的另外两个检测点（它的 README 有完整符号表）：
+ *   proc_pid_wchan —— 被 ptrace 停住的进程，/proc/<pid>/wchan 会显示
+ *                     ptrace_stop，一眼就是"有人在调它"
+ *   do_task_stat   —— /proc/<pid>/stat 第 3 字段是进程状态，
+ *                     T/t 表示 stopped/tracing
+ *
+ * 两个都用 kretprobe 改 seq_file 输出，和 comm_show 一模一样的套路。
+ */
+static bool on_wchan_hide = true;
+
+static int wchan_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
+	return 0;
+}
+
+static int wchan_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+	struct seq_file *m = s->m;
+	size_t start, len;
+
+	if (!on_wchan_hide || !m || !m->buf)
+		return 0;
+	if (m->count <= s->old_count || s->old_count >= m->size)
+		return 0;
+
+	start = (m->count < s->old_count) ? 0 : s->old_count;
+	len = m->count - start;
+	if (len < 5)
+		return 0;
+
+	/* ptrace_stop / ptrace_stop_xxx 都盖掉；正常 wchan 是别的符号名 */
+	if (len >= 11 && !memcmp(m->buf + start, "ptrace_stop", 11)) {
+		m->buf[start] = '0';
+		m->buf[start + 1] = '\n';
+		m->count = start + 2;
+		atomic64_inc(&n_stat);
+	}
+	return 0;
+}
+
+static struct kretprobe kr_wchan = {
+	.kp.symbol_name = "proc_pid_wchan",
+	.entry_handler = wchan_entry,
+	.handler = wchan_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 64,
+};
+
+static bool on_stat_state_hide = true;
+
+static int stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
+	return 0;
+}
+
+/* stat 第 3 字段：最后一个 ')' 后面是 " X "，X 是状态字符。
+ * comm 里可能含 ')'，所以从后往前找。T/t = stopped/tracing，改成 S = sleeping。 */
+static int stat_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+	struct seq_file *m = s->m;
+	size_t start, len, i;
+
+	if (!on_stat_state_hide || !m || !m->buf)
+		return 0;
+	if (m->count <= s->old_count || s->old_count >= m->size)
+		return 0;
+
+	start = (m->count < s->old_count) ? 0 : s->old_count;
+	len = m->count - start;
+	if (len < 8)
+		return 0;
+
+	for (i = start + len; i > start; i--) {
+		if (m->buf[i - 1] != ')')
+			continue;
+		/* buf[i] 应是空格，buf[i+1] 是状态字符 */
+		if (i + 1 < start + len && m->buf[i] == ' ') {
+			char c = m->buf[i + 1];
+
+			if (c == 'T' || c == 't') {
+				m->buf[i + 1] = 'S';
+				atomic64_inc(&n_stat);
+			}
+		}
+		break;
+	}
+	return 0;
+}
+
+static struct kretprobe kr_statstate = {
+	.kp.symbol_name = "do_task_stat",
+	.entry_handler = stat_entry,
+	.handler = stat_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 128,
+};
+
 static struct kretprobe kr_tcp = {
 	.kp.symbol_name = "tcp4_seq_show",
 	.entry_handler = tcp_entry,
@@ -2129,6 +2238,7 @@ static void disarm_all(void)
 	};
 	struct kretprobe *rets[] = {
 		&kr_stat, &kr_tcp, &kr_tcp6, &kr_unix, &kr_comm,
+		&kr_wchan, &kr_statstate,
 	};
 	int i;
 
@@ -2265,6 +2375,14 @@ static int __init mymod_init(void)
 	if (on_comm_hide && arm_ret(&kr_comm)) {
 		soft_fail++;
 		on_comm_hide = false;
+	}
+	if (on_wchan_hide && arm_ret(&kr_wchan)) {
+		soft_fail++;
+		on_wchan_hide = false;
+	}
+	if (on_stat_state_hide && arm_ret(&kr_statstate)) {
+		soft_fail++;
+		on_stat_state_hide = false;
 	}
 	if (on_tcp && arm_ret(&kr_tcp)) {
 		soft_fail++;
@@ -2563,6 +2681,8 @@ static void load_config(void)
 			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
 			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
+			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');
+			else if (!strcmp(k, "on_stat_state")) on_stat_state_hide = (v[0] == '1');
 			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
 			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
 			else if (!strcmp(k, "allow_uid")) {
