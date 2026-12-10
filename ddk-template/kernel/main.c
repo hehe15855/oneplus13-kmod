@@ -2132,6 +2132,9 @@ static struct kretprobe kr_statstate = {
  */
 static bool on_open_trace;
 
+/* init 里 kobject_del 前存的 parent，卸载时用来把 kobject 加回去 */
+static struct kobject *kobj_parent_bak;
+
 /* strncpy_from_user 没在 GKI 导出表里，直接 extern 会变成未定义符号、
  * insmod 报 ENOENT（v7.14 就是这么栽的）。走 my_lookup_name 动态取地址。 */
 typedef long (*strncpy_from_user_fn)(char *dst, const char __user *src, long count);
@@ -2310,6 +2313,13 @@ static void disarm_all(void)
  */
 static struct delayed_work ho_watch;
 static bool ho_watch_on;
+/* 卸载时先置上，work 下次跑完就不再重排。
+ * 光靠 cancel_delayed_work_sync 不够稳：它要等 work 跑完，而 work 末尾
+ * 无条件 schedule_delayed_work，靠内核的 WORK_OFFQ_CANCELING 兜底。
+ * 实际遇到过 rmmod 卡住、gh-watchdog 超时硬重启（ramoops 里
+ * "Process Name: rmmod" + "Causing a PCOM Apps Watchdog bite"）。
+ * 自己加标志，路径是确定的。 */
+static bool ho_watch_stop;
 static char ho_lost_last[120];
 
 static bool kp_still_ours(struct kprobe *kp)
@@ -2329,6 +2339,9 @@ static void ho_watch_fn(struct work_struct *w)
 	int i;
 
 	(void)w;
+	if (ho_watch_stop)
+		return;
+
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
 		struct kprobe *kp = all[i];
 
@@ -2548,6 +2561,15 @@ static int __init mymod_init(void)
 	 * parent 加回一个已经不在树上的节点，那才是真冲突。
 	 * state_in_sysfs 是内核自己维护的真话，比猜谁先谁后可靠。 */
 	if (THIS_MODULE->mkobj.kobj.state_in_sysfs) {
+		/* 卸载时要能加回去：kobject_del 内部会把 kobj->parent 置 NULL 并
+		 * 放掉引用，所以必须在这里先存一份。
+		 *
+		 * 为什么必须加回去 —— ramoops 抓到的崩溃栈：
+		 *   rmmod → free_module → mod_sysfs_teardown → sysfs_remove_group
+		 *        → kernfs_find_and_get_ns  ← Oops 96000006 空指针
+		 * 这个内核的 mod_sysfs_teardown 没有 state_in_sysfs 保护，直接调
+		 * sysfs_remove_group；kobj 已经被摘掉、sd 是 NULL，一取就炸。 */
+		kobj_parent_bak = THIS_MODULE->mkobj.kobj.parent;
 		kobject_del(&THIS_MODULE->mkobj.kobj);
 	} else if (log_hits) {
 		pr_debug(DRV ": /sys/module already taken down by others, skip\n");
@@ -2574,6 +2596,18 @@ static int __init mymod_init(void)
 
 static void __exit mymod_exit(void)
 {
+	/* 把 kobject 加回 sysfs，否则 mod_sysfs_teardown 会空指针 Oops。
+	 * 代价是内核会刷一条 sysfs WARNING、taint bit 9 置脏 —— 但这台机器
+	 * panic_on_warn=0 且 taint 早就是 4608（bit9+bit12），不会因此 panic。
+	 * 崩机比脏一个位严重得多。 */
+	if (kobj_parent_bak && !THIS_MODULE->mkobj.kobj.state_in_sysfs) {
+		int r = kobject_add(&THIS_MODULE->mkobj.kobj, kobj_parent_bak, NULL);
+		if (r)
+			pr_info(DRV ": exit: kobject_add failed (%d), teardown may oops\n", r);
+		kobj_parent_bak = NULL;
+	}
+
+	ho_watch_stop = true;
 	if (ho_watch_on) {
 		cancel_delayed_work_sync(&ho_watch);
 		ho_watch_on = false;
