@@ -50,6 +50,14 @@ static bool on_maps = true;
 static bool on_status = true;
 static bool on_tcp = true;
 
+/* opentrace 的开关与状态。
+ * 必须声明在 prctl 处理器之前 —— MC_TRACE_PID 分支要用它们，
+ * 放到文件后半部分会报 use of undeclared identifier（v7.32 第一次编译就栽在这）。 */
+static bool on_open_trace;
+static pid_t trace_tgid;        /* 0 = 不跟踪任何进程 */
+static unsigned long trace_window;
+static int trace_budget;
+
 /* 门槛从 10000 降到 2000。
  *
  * 【为什么要改】原来的 10000 只保住 App（uid 10202 这类）。实测发现
@@ -2198,11 +2206,6 @@ static struct kretprobe kr_statstate = {
  * 所以这一版只记日志，一个字都不改。开 on_open_trace=1 才生效。
  * 这是热路径（每次 open 都过），只在排查时开。
  */
-static bool on_open_trace;
-/* opentrace 的目标进程与限流。trace_tgid=0 表示不跟踪任何进程。 */
-static pid_t trace_tgid;
-static unsigned long trace_window;
-static int trace_budget;
 
 /* init 里 kobject_del 前存的 parent，卸载时用来把 kobject 加回去 */
 static struct kobject *kobj_parent_bak;
