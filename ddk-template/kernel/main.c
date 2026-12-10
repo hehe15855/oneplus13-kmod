@@ -1730,7 +1730,9 @@ static void hidepro_exit(void)
 #define MC_SWITCH   2
 #define MC_HIDEPID  3
 #define MC_SHADOW       4   /* 影子页单页：arg3 = VA（页对齐） */
-#define MC_SHADOW_RANGE 5   /* 影子页区间：arg3 = 起始 VA，arg4 = 页数（1..16） */
+#define MC_SHADOW_RANGE 5   /* 影子页区间：arg3 = 起始 VA，arg4 = 页数
+			     * （1..SHADOW_MAX_PAGES，当前 64）。全有或全无：
+			     * 中途失败会把已装好的页全部回滚。 */
 #define MC_TRACE_PID    6   /* opentrace：arg3=0 跟踪调用者自己，arg3=1 取消 */
 
 /* 多页上限。放这里是因为 prctl 分支要校验页数，而影子页的实现

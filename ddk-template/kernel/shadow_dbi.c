@@ -110,7 +110,8 @@ static int enc_tbz(u32 insn, s64 delta, u32 *out)
 
 /*
  * 生成 MOVZ/MOVK 序列把 imm 装进 Xd。
- * 返回指令条数（1..4），失败返回负。
+ * 返回指令条数，恒为 1..4（不会返回负数）—— 调用方那两个
+ * "if (n < 0) return n" 是防御性写法，实际不会进。
  */
 static int emit_mov_imm64(u32 insns[4], u32 rd, u64 imm)
 {
@@ -213,11 +214,9 @@ static int recomp_ldr_lit(struct dbi_page *d, u32 insn, u64 orig_pc, int pass)
 	u32 seq[4];
 	int n, i;
 
-	/* 目标必须在同一页内才能安全换成绝对地址读取；
-	 * 页外的话它仍然可读（那个页没打 UXN），但地址要算对。 */
-	/* target 可能落在任何页（.rodata 常在别的页）。
-	 * 这里直接读那个绝对地址是合法的（UXN 只拦执行不拦读），
-	 * 但地址必须算得出来；算不出来就返回失败，不硬编。 */
+	/* target 可以落在任何页（.rodata 常在别的页）—— 没有"必须同页"
+	 * 的约束：这里把地址算成绝对值再读，UXN 只拦执行不拦读，读别页
+	 * 完全合法。唯一要求是地址算得出来，算不出来就返回失败，不硬编。 */
 	if (rt == 31)              /* XZR/WZR 不能当地址寄存器用 */
 		return -EINVAL;
 	n = emit_mov_imm64(seq, rt, target);
@@ -466,7 +465,19 @@ int dbi_recompile(struct dbi_page *d)
 			rc = recomp_ldr_lit(d, insn, pc, 2);
 		} else if ((insn & 0xFF000000u) == 0xD8000000u) { /* PRFM lit */
 			d->expanded++;
-			rc = emit(d, 0xD503201Fu);   /* 换成 NOP */
+			/* 预取只是提示，丢掉只影响性能，换 NOP 最安全 */
+			rc = emit(d, 0xD503201Fu);
+		} else if ((insn & 0xFF000000u) == 0x1C000000u || /* LDR St literal */
+			   (insn & 0xFF000000u) == 0x5C000000u || /* LDR Dt literal */
+			   (insn & 0xFF000000u) == 0x9C000000u) { /* LDR Qt literal */
+			/* SIMD 版 LDR (literal)：opc 与 V 位跟整数版不同，换成
+			 * SIMD immediate load 需要精确重编码（0x3D400000 族），
+			 * 编错就是读到别的数据、行为静默出错，比不装更危险。
+			 *
+			 * 所以这里判失败：让 dbi_recompile 汇总成 -ENOSPC，
+			 * 调用方不会 arm 这一页。真机上这类指令在 .text 里
+			 * 占比很低，牺牲可接受。 */
+			rc = -EOPNOTSUPP;
 		} else {
 			d->passthrough++;
 			rc = emit(d, insn);

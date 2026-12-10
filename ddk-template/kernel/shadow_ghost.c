@@ -168,8 +168,19 @@ static unsigned long find_hole(struct mm_struct *mm, unsigned long near,
 		addr = vma->vm_end;
 	}
 
-	/* 往下找：同样不能只看 !vma */
-	for (addr = (near & PAGE_MASK); addr > 0x10000 && addr + range > near; ) {
+	/* 往下找：同样不能只看 !vma。
+	 *
+	 * 下界写清楚：不能低到 near - range（防下溢），也不能低于 0x10000
+	 * （保留低地址区）。原来条件是 addr + range > near，range 传
+	 * 0x20000000 时几乎恒真，实际只靠 addr > 0x10000 停 —— 读起来像
+	 * 有范围控制其实没有，这里改成显式比较。 */
+	{
+		unsigned long floor = (near > range) ? (near - range) : 0x10000UL;
+
+		if (floor < 0x10000UL)
+			floor = 0x10000UL;
+
+	for (addr = (near & PAGE_MASK); addr > floor; ) {
 		vma = find_vma(mm, addr);
 		if (!vma) {
 			/* addr 下方没有任何 VMA：空洞是 [0x10000, addr) */
@@ -196,6 +207,7 @@ static unsigned long find_hole(struct mm_struct *mm, unsigned long near,
 			continue;
 		}
 		addr = vma->vm_start;
+	}
 	}
 
 	mmap_read_unlock(mm);
