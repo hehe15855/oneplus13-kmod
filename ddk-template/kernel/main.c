@@ -2977,6 +2977,25 @@ static int shadow_arm_at(unsigned long va)
 	}
 	mmap_read_unlock(mm);
 
+	/* 影子页要挂 do_mem_abort 才能处理 UXN 触发的异常，那一步要用
+	 * 写代码段的 aarch64_insn_patch_text。它只在 ihook_init 里查过，
+	 * 而 ihook_init 被 on_ihook 挡着（on_ihook 永远是 0，inline hook
+	 * 从没在真机跑通过）。不补这一步，ih_install 会以 -ENOSYS 返回，
+	 * 影子页永远装不上。
+	 *
+	 * 这里单独查一次：符号在 kallsyms 里（实测 1 条），只是没导出
+	 * （__ksymtab 计数 0），所以必须走 my_lookup_name，不能静态引用。 */
+	if (!ih_patch_arr) {
+		if (!p_patch_text)
+			p_patch_text = (void *)my_lookup_name("aarch64_insn_patch_text");
+		if (p_patch_text)
+			ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
+	}
+	if (!ih_patch_arr) {
+		pr_err(DRV ": shadow: aarch64_insn_patch_text unavailable\n");
+		return -ENOSYS;
+	}
+
 	if (ih_install(&ih_abort, &ih_abort_ptr, "do_mem_abort",
 		       (void *)ih_abort_thunk)) {
 		pr_err(DRV ": shadow: hook do_mem_abort failed\n");
