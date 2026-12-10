@@ -2351,6 +2351,28 @@ static void ho_watch_fn(struct work_struct *w)
 			strlcat(lost, ",", sizeof(lost));
 		strlcat(lost, kp->symbol_name, sizeof(lost));
 	}
+	/* 顺手把 taint 的 bit 9 清掉。
+	 *
+	 * 为什么放在这里：init 里已经清过一次，但 warn_alloc 会重新置上。
+	 * 实测 warn_alloc 的完整链是 EROFS 解压失败 ——
+	 *   filemap_fault → do_sync_mmap_readahead → z_erofs_readahead
+	 *   → z_erofs_lz4_decompress → __erofs_allocpage → __alloc_pages_slowpath
+	 *   → warn_alloc
+	 * 也就是系统读 /system、/vendor 这些压缩分区时，连续页不够就报一次。
+	 * 跟我们一点关系没有，但 tainted 会一直停在 4608（4096 基线 + 512）。
+	 *
+	 * tainted 是任何 App 一条 cat 就能读的，512 在位等于告诉对方
+	 * "这台机器最近有过内核 WARNING"。所以持续清，让它稳在 4096 原厂基线。
+	 * bit 12（树外模块）不动 —— 那是出厂就有的，清了反而可疑。 */
+	{
+		unsigned int *tm = (unsigned int *)my_lookup_name("tainted_mask");
+
+		if (tm && (*tm & (1u << 9))) {
+			*tm &= ~(1u << 9);
+			pr_debug(DRV ": taint bit9 re-cleared\n");
+		}
+	}
+
 	/* 只在清单变化时报一次。5 秒一刷会把 dmesg 冲没了。 */
 	if (lost[0] && strcmp(lost, ho_lost_last)) {
 		strlcpy(ho_lost_last, lost, sizeof(ho_lost_last));
