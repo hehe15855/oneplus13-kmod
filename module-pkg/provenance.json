@@ -1,0 +1,14 @@
+{
+  "module": "mymod",
+  "version": "1.6-ddk",
+  "build_system": "GitHub Actions + official DDK container",
+  "build_workflow": ".github/workflows/build-ddk.yml",
+  "ddk_image": "ghcr.io/ylarod/ddk:android15-6.6",
+  "expected_vermagic": "6.6.127-4k-g46a034eca005-dirty SMP preempt mod_unload modversions aarch64",
+  "expected_versions_section_bytes": 0,
+  "ko_size": 49624,
+  "ko_sha256": "d59b4970e582b3ae30b4915 (srcversion only, see artifact)",
+  "kprobes": 11,
+  "params": 9,
+  "susfs_slot_overlap": 0
+}

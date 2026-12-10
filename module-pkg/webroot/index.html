@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>mymod 配置</title>
+<style>
+:root{color-scheme:light dark;--bg:#0f1216;--card:#171b21;--line:#242a33;--txt:#e6e9ee;--dim:#8b95a5;--acc:#5aa9ff;--ok:#3ddc97;--warn:#ffb454;--track:#2b323c;--knob:#8b95a5}
+@media (prefers-color-scheme:light){:root{--bg:#f2f4f7;--card:#ffffff;--line:#e2e6ec;--txt:#16191f;--dim:#687180;--acc:#1a73e8;--ok:#0f9d58;--warn:#e37400;--track:#d6dbe3;--knob:#98a1ad}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;padding:16px 14px 96px;background:var(--bg);color:var(--txt);font:15px/1.55 -apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif}
+.topbar{display:flex;align-items:center;gap:10px;margin:0 0 4px}
+.back{flex:0 0 34px;width:34px;height:34px;padding:0;border-radius:17px;border:1px solid var(--line);background:var(--card);color:var(--txt);font-size:17px;line-height:1;display:flex;align-items:center;justify-content:center}
+h1{font-size:17px;margin:0;font-weight:600}
+.sub{color:var(--dim);font-size:12.5px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px 14px;margin-bottom:14px}
+.card h2{font-size:12.5px;color:var(--dim);font-weight:500;margin:14px 0 6px;letter-spacing:.04em}
+.row{display:flex;align-items:center;justify-content:space-between;padding:11px 0;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.row .n{flex:1;padding-right:12px}
+.row .n b{font-weight:500;font-size:14.5px}
+.row .n i{display:block;font-style:normal;color:var(--dim);font-size:11.5px;margin-top:2px;line-height:1.45}
+.sw{position:relative;width:48px;height:28px;flex:0 0 48px}
+.sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;z-index:2}
+.sw span{position:absolute;inset:0;background:var(--track);border-radius:14px;transition:background .18s}
+.sw span::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:11px;background:var(--knob);transition:transform .18s,background .18s}
+.sw input:checked + span{background:rgba(90,169,255,.32)}
+.sw input:checked + span::after{transform:translateX(20px);background:var(--acc)}
+.sw input:disabled + span{opacity:.38}
+.num{width:104px;flex:0 0 104px;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font:inherit;font-size:14px;text-align:right}
+.bar{position:fixed;left:0;right:0;bottom:0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--line);display:flex;gap:10px}
+button{flex:1;border:0;border-radius:12px;padding:14px;font-size:15px;font-weight:600;color:#fff;background:var(--acc)}
+button.ghost{background:var(--card);color:var(--txt);border:1px solid var(--line)}
+button:active{opacity:.75}
+#msg{position:fixed;left:14px;right:14px;bottom:calc(84px + env(safe-area-inset-bottom));background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:13.5px;display:none;line-height:1.5;color:var(--txt)}
+#msg.on{display:block}
+#msg.ok{border-color:var(--ok)}
+#msg.bad{border-color:#e5484d}
+.st{color:var(--dim);font-size:12.5px;padding:10px 0;word-break:break-all}
+.st b{color:var(--txt);font-weight:500}
+</style>
+</head>
+<body>
+
+<div class="topbar"><button class="back" onclick="goBack()" aria-label="返回">&#8592;</button><h1>mymod 配置</h1></div>
+<div class="sub">改完点保存 → 重启手机生效（内核模块参数不能热改）</div>
+
+<div class="card">
+  <h2>隐藏层 · 常用</h2>
+  <div class="row"><div class="n"><b>端口隐藏</b><i>把 27042 / 27043 / 38888 这几行从 /proc/net/tcp 和 tcp6 里整条抹掉。App 读这个文件时看不到，就知道没有服务在监听。注：只能藏文件记录，真实的 TCP 连接藏不掉。</i></div>
+    <label class="sw"><input type="checkbox" id="on_tcp"><span></span></label></div>
+  <div class="row"><div class="n"><b>unix socket 隐藏</b><i>把 frida-zymbiote 和 adb 的抽象 socket 从 /proc/net/unix 抹掉。这一层比端口更容易被忽略，很多检测就查这里。</i></div>
+    <label class="sw"><input type="checkbox" id="on_adb"><span></span></label></div>
+  <div class="row"><div class="n"><b>TracerPid 伪装</b><i>App 读自己的 /proc/self/status 时 TracerPid 显示 0。正常被调试会是非零，这一位直接暴露有人在跟。只对读自己生效。</i></div>
+    <label class="sw"><input type="checkbox" id="on_status"><span></span></label></div>
+  <div class="row"><div class="n"><b>maps 注入库隐藏</b><i>把注入的 .so（frida-agent 之类）从 /proc/self/maps 里摘掉 vm_file，路径就不显示了。只处理进程读自己的 maps，读别人的不碰。</i></div>
+    <label class="sw"><input type="checkbox" id="on_maps"><span></span></label></div>
+</div>
+
+<div class="card">
+  <h2>探活拦截 · 常用</h2>
+  <div class="row"><div class="n"><b>kill 探活拦截</b><i>检测方常用 kill(pid, 0) 探进程在不在。开了对隐藏进程返回 No such process，而不是 Operation not permitted —— 后者等于告诉对方有东西但你看不见。这一层不装就会露。</i></div>
+    <label class="sw"><input type="checkbox" id="on_kill"><span></span></label></div>
+  <div class="row"><div class="n"><b>attr 探活拦截</b><i>sched_getattr 也是探活手段之一，原理同 kill。开了对隐藏进程返回 ESRCH。</i></div>
+    <label class="sw"><input type="checkbox" id="on_attr"><span></span></label></div>
+  <div class="row"><div class="n"><b>端口探测拦截</b><i>App 直接 connect 到 27042 时返回连接被拒，跟真没服务一样。这是唯一能拦真实 TCP 的一层 —— 藏文件藏不住真实监听，只能靠这个挡。</i></div>
+    <label class="sw"><input type="checkbox" id="on_connect"><span></span></label></div>
+</div>
+
+<div class="card">
+  <h2>调试痕迹 · v7.16 新增</h2>
+  <div class="row"><div class="n"><b>线程名过滤</b><i>Frida 注入后必然产生 gmain / gdbus / gum-js-loop / pool-frida 这几个线程，名字写死在 frida-gum 里，检测方读 /proc/&lt;pid&gt;/task/&lt;tid&gt;/comm 一看就知道。开了把它们改成等长的 xxxx。</i></div>
+    <label class="sw"><input type="checkbox" id="on_comm_hide"><span></span></label></div>
+  <div class="row"><div class="n"><b>wchan 的 ptrace_stop</b><i>被调试的进程，/proc/&lt;pid&gt;/wchan 会显示 ptrace_stop，一眼就是有人在调。开了返回 0。</i></div>
+    <label class="sw"><input type="checkbox" id="on_wchan_hide"><span></span></label></div>
+  <div class="row"><div class="n"><b>stat 状态字符</b><i>/proc/&lt;pid&gt;/stat 第 3 字段是进程状态，T/t 表示被停住或正在 trace。开了改成 S（sleeping）。</i></div>
+    <label class="sw"><input type="checkbox" id="on_stat_state"><span></span></label></div>
+  <div class="row"><div class="n"><b>open 侦察（排查用，平时别开）</b><i>do_sys_openat2 是每次 open 都过的热路径，常驻会拖慢系统。开了把所有以 .so 结尾的 open 路径打进 dmesg，用来判断检测方算 CRC 时到底有没有读磁盘 so。</i></div>
+    <label class="sw"><input type="checkbox" id="on_open_trace"><span></span></label></div>
+</div>
+
+<div class="card">
+  <h2>实验项 · 有风险</h2>
+  <div class="row"><div class="n"><b>/proc 目录项隐藏</b><i>换 i_fop + i_op 让整个目录项消失。开机早期执行会卡开机，默认关。没事别开。</i></div>
+    <label class="sw"><input type="checkbox" id="on_hidepro"><span></span></label></div>
+  <div class="row"><div class="n"><b>影子页（UXN）</b><i>原页字节不动，只翻 PTE 的 UXN 位，执行时跳到 ghost 副本 —— 读到的还是原指令。打开只是放行，真正生效要目标 App 自己调：prctl(0x4D794D64, 4, 页地址, 0, 0)，页地址须 4KB 对齐；区间用 cmd=5，页数 ≤64。返回值 0 才算装上。默认关。</i></div>
+    <label class="sw"><input type="checkbox" id="on_shadow"><span></span></label></div>
+</div>
+
+<div class="card">
+  <h2>调试</h2>
+  <div class="row"><div class="n"><b>命中日志</b><i>每次拦截打一条 pr_info 进 dmesg，排查到底有没有生效用。平时关着省日志。默认关。</i></div>
+    <label class="sw"><input type="checkbox" id="log_hits"><span></span></label></div>
+  <div class="row"><div class="n"><b>uid 阈值</b><i>只有 uid 大于等于这个值的进程才过滤。默认 10000 —— 安卓 App 的 uid 从这里起算，system 和 root 在下面，不会被误伤。别低于 10000。</i></div>
+    <input class="num" type="number" id="uid_min" min="0" max="99999" step="1" value="10000"></div>
+  <div class="row"><div class="n"><b>受保护 PID</b><i>kill / tkill / tgkill / sched_getattr 这几条探活钩子只对这个 PID 生效，别的进程不受影响。0 = 不指定，钩子上报但不动手。这个值在 prctl(MC_HIDEPID) 之外也能直接从 config 写。</i></div>
+    <input class="num" type="number" id="protect_pid" min="0" max="999999" step="1" value="0"></div>
+  <div class="row"><div class="n"><b>受保护进程名</b><i>做探活拦截时要认作"自己人"的进程名，逗号分隔。frida server 改成 fs18 后，原来的特征名单（frida/gum-js/xposed…）一个都不命中，kill 探活就会被放行 —— 这里必须写实际用的名字。</i></div>
+    <input class="num" type="text" id="protect_comm" value="fs18" style="width:140px;flex:0 0 140px;text-align:left"></div>
+  <div class="row"><div class="n"><b>白名单 uid</b><i>这些 uid 即使超过阈值也不拦。本机 DSH 跑在 10376，不加进去它连 38888 会被自己的 connect 层挡住。逗号分隔，最多 8 个。</i></div>
+    <input class="num" type="text" id="allow_uid" value="10376,10474" style="width:140px;flex:0 0 140px;text-align:left"></div>
+  <div class="row"><div class="n"><b>要藏的端口</b><i>/proc/net/tcp 与 unix 里抹掉的端口，逗号分隔。必须包含 frida server 实际监听的端口（现在是 38888），否则 App 一读就看见。</i></div>
+    <input class="num" type="text" id="hide_ports" value="27042,27043,38888" style="width:140px;flex:0 0 140px;text-align:left"></div>
+</div>
+
+<div class="card">
+  <h2>影子页怎么用</h2>
+  <div class="row"><div class="n"><b>没有 insmod 参数了</b><i>老版本靠 shadow_va= 传地址，现在不用了 —— 那会在 /sys/module 下建组，等于把模块名暴露给 SUSFS。现在改成由目标 App 自己调 prctl，地址在调用时给。</i></div></div>
+  <div class="row"><div class="n"><b>成功判据</b><i>prctl 返回 0 = 装上去了。返回 -1 是 libc 包装后的错误，要看 errno；直接 syscall(167, ...) 能拿到内核原始负值。失败时 dmesg 有 mymod shadow 的 pr_err，成功没有日志（那句 shadow armed 是 pr_debug，默认不打印）。</i></div></div>
+</div>
+
+<div class="card">
+  <h2>当前状态</h2>
+  <div class="st" id="st">读取中…</div>
+</div>
+
+<div class="bar">
+  <button class="ghost" onclick="loadCfg()">重新读取</button>
+  <button onclick="saveCfg()">保存</button>
+</div>
+
+<div id="msg"></div>
+
+<script>
+/* on_hide_proc / on_ihook 没有 UI 开关，但必须列在这里：
+ * saveCfg 只写 KEYS 里有的键，漏掉就等于每次保存把它们从 config 删掉。
+ * 而 on_hide_proc 代码默认 true（危险层），删了就变默认开。
+ * 没有对应 input 时 getElementById 返回 null，会写成 0 —— 正是我们要的。 */
+var KEYS = ["on_tcp","on_adb","on_status","on_maps","on_kill","on_attr","on_connect","on_comm_hide","on_wchan_hide","on_stat_state","on_open_trace","on_hidepro","on_shadow","log_hits","on_hide_proc","on_ihook"];
+var NUMKEYS = ["uid_min","protect_pid"];
+var STRKEYS = ["protect_comm","allow_uid","hide_ports"];
+var DIR = "/data/adb/modules/mymod";
+
+/* 全部 20 个键的默认值。
+ *
+ * 为什么要有这张表：以前保存只写"面板上有输入框的键"，没有输入框的
+ * （allow_uid / hide_ports）就被从 config 里删掉了。实测后果：
+ *   allow_uid 没了 -> DSH 自己（uid 10376）不再被当自己人，
+ *                     frida 客户端连 38888 会被自己的 connect 层挡住
+ *   hide_ports 没了 -> 退回代码里的硬编码值
+ * 现在保存时用「默认值 + 读到的现况 + 面板当前值」三层合并，
+ * 即使读 config 失败，也一定会把 20 个键写全。 */
+var DEFAULTS = {
+  on_tcp:"1", on_adb:"1", on_status:"1", on_maps:"1", on_kill:"1", on_attr:"1",
+  on_connect:"1", on_comm_hide:"1", on_wchan_hide:"1", on_stat_state:"1",
+  on_open_trace:"0", on_hidepro:"0", on_shadow:"0", log_hits:"0",
+  on_hide_proc:"0", on_ihook:"0",
+  uid_min:"10000",
+  protect_pid:"0",
+  protect_comm:"fs18",
+  allow_uid:"10376,10474",
+  hide_ports:"27042,27043,38888"
+};
+
+function goBack(){
+  try { if (window.ksu && ksu.exit) { ksu.exit(); return; } } catch (e) {}
+  try { if (window.history.length > 1) { window.history.back(); return; } } catch (e) {}
+  try { window.close(); } catch (e) {}
+}
+
+function sh(cmd){
+  if (window.ksu && ksu.exec) {
+    try { return Promise.resolve(ksu.exec(cmd)); }
+    catch (e) { return Promise.reject(e); }
+  }
+  return Promise.reject(new Error("没有 ksu.exec：请用 KernelSU / SukiSU 管理器打开本页面"));
+}
+
+// 把 ksu.exec 的各种返回形态统一成字符串
+function out(r){
+  if (r === null || r === undefined) return "";
+  if (typeof r === "string") return r;
+  if (Array.isArray(r)) return r.join("\n");
+  if (r.stdout !== undefined) {
+    return Array.isArray(r.stdout) ? r.stdout.join("\n") : String(r.stdout);
+  }
+  if (r.result !== undefined) return String(r.result);
+  return String(r);
+}
+
+function say(t, cls){
+  var m = document.getElementById("msg");
+  m.textContent = t;
+  m.className = "on " + (cls || "");
+  clearTimeout(window.__t);
+  window.__t = setTimeout(function(){ m.className = ""; }, 6000);
+}
+
+function loadCfg(){
+  sh("cat " + DIR + "/config 2>/dev/null").then(function(r){
+    var txt = out(r);
+    var map = {};
+    txt.split("\n").forEach(function(l){
+      var m = l.match(/^\s*([a-z_]+)\s*=\s*(\S+)\s*$/);
+      if (m) map[m[1]] = m[2];
+    });
+    KEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (!el) return;
+      var def = (k === "on_hidepro" || k === "on_shadow" || k === "log_hits") ? false : true;
+      el.checked = (k in map) ? (map[k] === "1") : def;
+    });
+    NUMKEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (el) el.value = (k in map) ? map[k] : (DEFAULTS[k] || "0");
+    });
+    STRKEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (el) el.value = (k in map) ? map[k] : "fs18";
+    });
+    loadStatus();
+  }).catch(function(e){
+    KEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (!el) return;
+      el.checked = (k === "on_hidepro" || k === "on_shadow" || k === "log_hits") ? false : true;
+    });
+    say("读取失败：" + e.message + "（开关已按默认值显示，保存前请先确认）", "bad");
+  });
+}
+
+function loadStatus(){
+  var parts = [];
+  sh("cat " + DIR + "/module.prop 2>/dev/null | grep ^version=").then(function(r){
+    parts.push("<b>版本</b> " + (out(r).replace("version=","").trim() || "?"));
+    return sh("cat /proc/sys/kernel/tainted 2>/dev/null");
+  }).then(function(r2){
+    parts.push("<b>tainted</b> " + (out(r2).trim() || "?"));
+    return sh("tail -3 " + DIR + "/load.log 2>/dev/null");
+  }).then(function(r3){
+    var log = out(r3).replace(/\n/g," · ").slice(0,160);
+    var pending = document.getElementById("st");
+    if (pending) pending.innerHTML = parts.join(" &nbsp;·&nbsp; ") + (log ? "<br><b>最近日志</b> " + log : "");
+    // 入口让位清单：安装时哪些 hook 因为入口已被别的模块（LinYu / SUSFS 之类）
+    // 打了跳转而主动跳过。空 / none 表示全部装上。
+    // 优先读 dmesg：运行中若被后装模块覆盖，内核会追加一条新的 handover 行，
+    // handover.log 只在 load.sh 跑的那一刻写过一次，读它是旧的。
+    return sh("dmesg 2>/dev/null | grep 'mymod handover:' | tail -1 || cat " + DIR + "/handover.log 2>/dev/null").then(function(r4){
+      var raw = out(r4).trim();
+      var mm = raw.match(/mymod handover:\s*(.+)$/);
+      var ho = mm ? mm[1].trim() : raw;
+      var extra = "";
+      if (ho === "unknown" || ho === "") {
+        extra = " &nbsp;·&nbsp; <b style=\"color:#e8a33d\">让位</b> 未记录";
+      } else if (ho !== "none") {
+        extra = " &nbsp;·&nbsp; <b style=\"color:#e8a33d\">已让位</b> " +
+                ho.split(",").filter(Boolean).join(" · ");
+      }
+      var el = document.getElementById("st");
+      if (el) el.innerHTML = parts.join(" &nbsp;·&nbsp; ") + extra + (log ? "<br><b>最近日志</b> " + log : "");
+    });
+  }).catch(function(e){ document.getElementById("st").textContent = "状态读取失败：" + e.message; });
+}
+
+/* 保存 = 默认值 -> 读到的现况 -> 面板当前值，三层合并后整份写回。
+ *
+ * 为什么这样：以前只写"面板上有控件的键"，allow_uid / hide_ports 没有
+ * 输入框，每次保存都被删掉。allow_uid 一没，DSH 自己（uid 10376）就不在
+ * 白名单里，frida 客户端连 38888 会被自己的 connect 层挡下来。
+ * 现在 DEFAULTS 兜住全部 20 个键：读 config 失败也一定写全。 */
+function saveCfg(){
+  var readP;
+  try { readP = sh("cat " + DIR + "/config 2>/dev/null"); }
+  catch (e) { readP = Promise.resolve(""); }
+
+  readP.then(function(r){ return out(r); })
+       .catch(function(){ return ""; })
+       .then(function(txt){
+    var cur = {};
+    Object.keys(DEFAULTS).forEach(function(k){ cur[k] = DEFAULTS[k]; });
+
+    String(txt || "").split("\n").forEach(function(l){
+      var m = l.match(/^\s*([a-z_]+)\s*=\s*(\S+)\s*$/);
+      if (m) cur[m[1]] = m[2];
+    });
+
+    KEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (el) cur[k] = el.checked ? "1" : "0";
+    });
+    NUMKEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (!el) return;
+      var v = parseInt(el.value, 10);
+      if (!isFinite(v) || v < 0) v = parseInt(DEFAULTS[k], 10) || 0;
+      if (v > 99999) v = 99999;
+      cur[k] = String(v);
+    });
+    STRKEYS.forEach(function(k){
+      var el = document.getElementById(k);
+      if (!el) return;
+      var v = String(el.value).replace(/[^A-Za-z0-9_,.-]/g, "");
+      if (v) cur[k] = v;
+    });
+
+    var body = Object.keys(cur).map(function(k){ return k + "=" + cur[k]; }).join("\n") + "\n";
+    var b64 = btoa(body);
+
+    sh("echo '" + b64 + "' | base64 -d > " + DIR + "/config && chmod 600 " + DIR + "/config")
+      .then(function(){
+        var tries = 0;
+        function verify(){
+          return sh("cat " + DIR + "/config").then(function(r){
+            if (out(r).indexOf("uid_min=") >= 0) return true;
+            if (++tries >= 3) return false;
+            return new Promise(function(res){
+              setTimeout(function(){ res(verify()); }, 200);
+            });
+          });
+        }
+        return verify();
+      })
+      .then(function(ok){
+        if (ok) say("已保存（" + Object.keys(cur).length + " 个键）。重启后生效。", "ok");
+        else say("写入已执行，但读回没看到内容；点『重新读取』确认，别重复点保存。", "bad");
+      })
+      .catch(function(e){ say("保存失败：" + e.message, "bad"); });
+  });
+}
+
+loadCfg();
+</script>
+</body>
+</html>
