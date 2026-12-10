@@ -984,6 +984,9 @@ static int ih_write4(void *addr, const u32 *insns)
 	return ih_patch_arr(addrs, (u32 *)insns, 4);
 }
 
+/* 定义在文件末尾的 arm() 旁边；ih_install 里被占时也要记一笔 */
+static void ho_note(const char *sym);
+
 static int ih_install(struct ihook *h, void **slot, const char *sym, void *replace)
 {
 	u32 patch[4];
@@ -1004,7 +1007,8 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	}
 	memcpy(h->backup, h->target, 16);
 	if (ih_already_hooked(h->backup)) {
-		if (log_hits) pr_debug(DRV ": ihook %s: already hooked by someone else, skip\n", sym);
+		pr_info(DRV ": %s is taken by others, step aside\n", sym);
+		ho_note(sym);
 		return -EBUSY;
 	}
 	for (i = 0; i < 4; i++) {
@@ -1944,11 +1948,80 @@ static struct kprobe kp_attr   = { .symbol_name = "__arm64_sys_sched_getattr", .
 /* 照 fgetpriority：删 sysfs 前先存父节点，恢复时才放得回原位 */
 
 
+/* ── 入口归属：所有 kprobe 挂点共用一份判断 ──────────────────
+ *
+ * 同一台机器上可能还装着别的内核模块（LinYu、SUSFS 之类），它们会用
+ * inline hook 把函数入口改成自己的跳转。这时候再往同一地址注册 kprobe，
+ * kprobe 会把对方的跳转指令当成"原始指令"备份下来，等我们卸载时再原样
+ * 写回 —— 对方的补丁就被还原没了，两个模块一起废。
+ *
+ * 所以每个挂点在注册前先看一眼入口：
+ *   ldr x16,#8 ; br x16   别人打的跳板
+ *   b <offset>            别人打的分支
+ *   brk #imm16            别人已经在这里注册了 kprobe
+ * 命中任一条就不挂，把名字记进 ho_skipped，init 末尾统一打一行给用户态读。
+ */
+static char ho_skipped[160];
+
+/* 同一个符号可能被两条路径各记一次（inline hook 被占 → 退回 kprobe → 又被占），
+ * 按逗号边界判重，避免清单里出现 "kill,kill"。 */
+static bool ho_has(const char *s)
+{
+	const char *p = ho_skipped;
+	size_t n = strlen(s);
+
+	while ((p = strstr(p, s))) {
+		bool left = (p == ho_skipped) || (p[-1] == ',');
+		bool right = (p[n] == ',' || p[n] == '\0');
+
+		if (left && right)
+			return true;
+		p += n;
+	}
+	return false;
+}
+
+static void ho_note(const char *sym)
+{
+	const char *s = strrchr(sym, '_');
+
+	s = s ? s + 1 : sym;
+	if (ho_has(s))
+		return;
+	if (ho_skipped[0])
+		strlcat(ho_skipped, ",", sizeof(ho_skipped));
+	strlcat(ho_skipped, s, sizeof(ho_skipped));
+}
+
+static bool entry_taken_by_other(void *addr)
+{
+	u32 i0, i1;
+
+	if (!addr)
+		return false;
+	i0 = READ_ONCE(*(u32 *)addr);
+	i1 = READ_ONCE(*((u32 *)addr + 1));
+
+	if (i0 == 0x58000050u && i1 == 0xD61F0200u)
+		return true;
+	if ((i0 & 0x7C000000u) == 0x14000000u)
+		return true;
+	if ((i0 & 0xFFE0001Fu) == 0xD4200000u)
+		return true;
+	return false;
+}
+
 static int arm(struct kprobe *kp)
 {
-	/* 不预检符号：register_kprobe 自己会检查，且它返回的 errno 才是真话。
-	 * 之前用 kp_lookup 预检 —— 那本身也是靠 register_kprobe 探的，
-	 * 探不到就把 -ENOENT 吞掉，真正的失败原因永远看不到。 */
+	/* 不预检符号是否存在：register_kprobe 自己会检查，它返回的 errno 才是真话。
+	 * 这里只查一件事——入口是不是已经被别人占了。 */
+	void *a = (void *)my_lookup_name(kp->symbol_name);
+
+	if (a && entry_taken_by_other(a)) {
+		pr_info(DRV ": %s is taken by others, step aside\n", kp->symbol_name);
+		ho_note(kp->symbol_name);
+		return 0;	/* 让位算成功，不占 crit_fail，不影响模块加载 */
+	}
 	return register_kprobe(kp);
 }
 
@@ -2131,6 +2204,8 @@ static int __init mymod_init(void)
 	 * 不新增任何 /proc 或 /sys 节点。 */
 	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
+	/* 让位清单：有谁被别的模块占了入口。用户态（load.sh → 面板）读这一行。 */
+	pr_info("mymod handover: %s\n", ho_skipped[0] ? ho_skipped : "none");
 	pr_debug("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
 		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
 		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err,
