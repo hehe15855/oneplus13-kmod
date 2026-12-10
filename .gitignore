@@ -9,3 +9,4 @@ src/*.mod.c
 src/.*.cmd
 src/Module.symvers
 src/modules.order
+symvers/kallsyms.device.txt
