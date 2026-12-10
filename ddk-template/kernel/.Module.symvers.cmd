@@ -1,1 +1,0 @@
-savedcmd_../kmod-ci/ddk-template/kernel/Module.symvers :=  scripts/mod/modpost -M -m  -E -w    -o ../kmod-ci/ddk-template/kernel/Module.symvers -T ../kmod-ci/ddk-template/kernel/modules.order -i Module.symvers -e 

@@ -10,3 +10,15 @@ src/.*.cmd
 src/Module.symvers
 src/modules.order
 symvers/kallsyms.device.txt
+
+# 内核模块编译产物：本地 make 生成，不该进仓库
+# （v7.32 之前这些一直被追踪，本地一编就污染工作区）
+ddk-template/kernel/*.o
+ddk-template/kernel/*.ko
+ddk-template/kernel/*.mod
+ddk-template/kernel/*.mod.c
+ddk-template/kernel/.*.cmd
+ddk-template/kernel/Module.symvers
+ddk-template/kernel/modules.order
+ddk-template/kernel/*.tmp
+ddk-template/kernel/.tmp_*

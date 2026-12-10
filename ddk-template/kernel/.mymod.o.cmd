@@ -1,1 +1,0 @@
-savedcmd_../kmod-ci/ddk-template/kernel/mymod.o := ld.lld -EL  -maarch64elf -z norelro --compress-debug-sections=zstd -z noexecstack   -r -o ../kmod-ci/ddk-template/kernel/mymod.o @../kmod-ci/ddk-template/kernel/mymod.mod 
