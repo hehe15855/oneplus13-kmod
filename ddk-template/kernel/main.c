@@ -2118,6 +2118,51 @@ static struct kretprobe kr_statstate = {
 	.maxactive = 128,
 };
 
+/* ---------- 5. open 侦察：谁在读 .so（日志版，不改行为） ---------- */
+/*
+ * 目的：验证"伪造磁盘 so"这条路有没有价值。
+ *
+ * 检测方算 CRC 的流程是 open(磁盘 so) → 读 → 算 hash，与内存比。
+ * 我们的对策是让这次 open 读到别的文件。但在动手之前必须先确认两件事：
+ *   1. 它到底会不会 open 磁盘 so（有的直接从 maps 内存读，不碰文件）
+ *   2. 走的是 do_sys_openat2 还是别的地方
+ *
+ * 所以这一版只记日志，一个字都不改。开 on_open_trace=1 才生效。
+ * 这是热路径（每次 open 都过），只在排查时开。
+ */
+static bool on_open_trace;
+
+/* strncpy_from_user 没在 GKI 导出表里，直接 extern 会变成未定义符号、
+ * insmod 报 ENOENT（v7.14 就是这么栽的）。走 my_lookup_name 动态取地址。 */
+typedef long (*strncpy_from_user_fn)(char *dst, const char __user *src, long count);
+static strncpy_from_user_fn p_strncpy_from_user;
+
+static int openat_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	char buf[80];
+	const char __user *fn = (const char __user *)regs->regs[1];
+	long n;
+
+	if (!fn)
+		return 0;
+
+	n = p_strncpy_from_user(buf, fn, sizeof(buf) - 1);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	/* 只看 .so，其余一律放过，避免刷屏 */
+	if (n > 3 && buf[n - 3] == '.' && buf[n - 2] == 's' && buf[n - 1] == 'o') {
+		pr_info("mymod opentrace: %s\n", buf);
+		atomic64_inc(&n_stat);
+	}
+	return 0;
+}
+
+static struct kprobe kp_openat = {
+	.symbol_name = "do_sys_openat2",
+	.pre_handler = openat_pre,
+};
+
 static struct kretprobe kr_tcp = {
 	.kp.symbol_name = "tcp4_seq_show",
 	.entry_handler = tcp_entry,
@@ -2235,6 +2280,7 @@ static void disarm_all(void)
 {
 	struct kprobe *all[] = {
 		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_connect, &kp_connect6,
+		&kp_openat,
 	};
 	struct kretprobe *rets[] = {
 		&kr_stat, &kr_tcp, &kr_tcp6, &kr_unix, &kr_comm,
@@ -2383,6 +2429,20 @@ static int __init mymod_init(void)
 	if (on_stat_state_hide && arm_ret(&kr_statstate)) {
 		soft_fail++;
 		on_stat_state_hide = false;
+	}
+	/* open 侦察：只在 log_hits 与 on_open_trace 同时开时才装。
+	 * do_sys_openat2 是每次 open 都过的热路径，不该常驻。 */
+	if (on_open_trace) {
+		p_strncpy_from_user = (strncpy_from_user_fn)my_lookup_name("strncpy_from_user");
+		if (!p_strncpy_from_user) {
+			pr_info(DRV ": open trace: strncpy_from_user not found, disabled\n");
+			on_open_trace = false;
+		} else if (arm(&kp_openat)) {
+			pr_info(DRV ": open trace: do_sys_openat2 hook failed, disabled\n");
+			on_open_trace = false;
+		} else {
+			pr_info(DRV ": open trace armed (.so only)\n");
+		}
 	}
 	if (on_tcp && arm_ret(&kr_tcp)) {
 		soft_fail++;
@@ -2683,6 +2743,7 @@ static void load_config(void)
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_stat_state")) on_stat_state_hide = (v[0] == '1');
+			else if (!strcmp(k, "on_open_trace")) on_open_trace = (v[0] == '1');
 			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
 			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
 			else if (!strcmp(k, "allow_uid")) {
