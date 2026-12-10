@@ -2047,7 +2047,12 @@ static int comm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct seq_file *m = s->m;
 	size_t start, len, n, i, k;
 
-	if (!on_comm_hide || !m || !m->buf)
+	/* uid 守卫：只改 App 读到的内容。
+	 * 少了这一句，system_server / init / root 读 /proc 时也会被改，
+	 * 它们的 seq_file 计数被外部改小，读循环会卡住 —— 用户态 Watchdog
+	 * 60 秒后重启整机。frida 一启动就会让这个钩子高频命中（ptrace_stop /
+	 * T 状态 / gum 线程名同时出现），所以"平时没事、一起 frida 就重启"。 */
+	if (!on_comm_hide || !m || !m->buf || !uid_is_app())
 		return 0;
 	if (m->count <= s->old_count || s->old_count >= m->size)
 		return 0;
@@ -2112,7 +2117,9 @@ static int wchan_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct seq_file *m = s->m;
 	size_t start, len;
 
-	if (!on_wchan_hide || !m || !m->buf)
+	/* uid 守卫：理由同 comm_ret —— 这条还会把 m->count 直接改小，
+	 * 对 system_server 的 seq_file 做这件事最危险。 */
+	if (!on_wchan_hide || !m || !m->buf || !uid_is_app())
 		return 0;
 	if (m->count <= s->old_count || s->old_count >= m->size)
 		return 0;
@@ -2159,7 +2166,8 @@ static int stat_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct seq_file *m = s->m;
 	size_t start, len, i;
 
-	if (!on_stat_state_hide || !m || !m->buf)
+	/* uid 守卫：理由同 comm_ret */
+	if (!on_stat_state_hide || !m || !m->buf || !uid_is_app())
 		return 0;
 	if (m->count <= s->old_count || s->old_count >= m->size)
 		return 0;
