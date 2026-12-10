@@ -2898,7 +2898,14 @@ static int shadow_set_uxn(struct vm_area_struct *vma, bool exec)
 	else
 		set_pte(ptep, __pte(pte_val(pte) | PTE_UXN));
 	pte_unmap_unlock(ptep, ptl);
-	flush_tlb_mm(vma->vm_mm);
+	/* 不用 flush_tlb_mm：它在这台机器上 ksymtab=0（未导出），
+	 * 模块直接调会 insmod 报 Unknown symbol。符号自检只查 kallsyms
+	 * （全符号表），拦不住这类问题，所以才漏到这里。
+	 *
+	 * 内联全刷：我们每次只改一页，理论上 tlbivae1is 更省，但要多拿
+	 * 一个 VA 参数和 ASID；全刷一次几十微秒，只在 arm/disarm 各跑一次，
+	 * 不在热路径上，直接全刷更省事也更不容易写错。 */
+	asm volatile("dsb ishst\n\ttlbi vmalle1is\n\tdsb ish\n\tisb\n" ::: "memory");
 	return 0;
 }
 
