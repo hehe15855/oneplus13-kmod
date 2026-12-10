@@ -25,6 +25,9 @@ jobs:
           echo "KERNEL_SRC=$KERNEL_SRC"
           ls "$KERNEL_SRC" | head -5
       - name: Build for ${{ matrix.kmi }}
+        env:
+          # 模块 Makefile 的硬门：没有这个变量就 $(error) 拒绝编译
+          MYMOD_DDK_BUILD: "1"
         run: |
           cd ddk-template/kernel
           export KDIR=$KERNEL_SRC

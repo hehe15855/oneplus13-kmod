@@ -1723,6 +1723,7 @@ static void hidepro_exit(void)
 #define MC_HIDEPID  3
 #define MC_SHADOW       4   /* 影子页单页：arg3 = VA（页对齐） */
 #define MC_SHADOW_RANGE 5   /* 影子页区间：arg3 = 起始 VA，arg4 = 页数（1..16） */
+#define MC_TRACE_PID    6   /* opentrace：arg3=0 跟踪调用者自己，arg3=1 取消 */
 
 /* 多页上限。放这里是因为 prctl 分支要校验页数，而影子页的实现
  * 在文件后半部分 —— 定义晚于使用就编不过。
@@ -1945,6 +1946,16 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 			spin_unlock_irqrestore(&hide_lock, fl);
 			return ret;
 		}
+	case MC_TRACE_PID:
+		/* opentrace 只跟踪一个进程：arg3=0 跟踪调用者自己，1=取消。
+		 * 只允许给自己设，别人替不了 —— 否则任何 App 都能把日志
+		 * 挂到别人身上。 */
+		if (!on_open_trace)
+			return -EPERM;
+		trace_tgid = arg3 ? 0 : current->tgid;
+		trace_window = 0;
+		trace_budget = 0;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -2188,6 +2199,10 @@ static struct kretprobe kr_statstate = {
  * 这是热路径（每次 open 都过），只在排查时开。
  */
 static bool on_open_trace;
+/* opentrace 的目标进程与限流。trace_tgid=0 表示不跟踪任何进程。 */
+static pid_t trace_tgid;
+static unsigned long trace_window;
+static int trace_budget;
 
 /* init 里 kobject_del 前存的 parent，卸载时用来把 kobject 加回去 */
 static struct kobject *kobj_parent_bak;
@@ -2199,19 +2214,58 @@ static strncpy_from_user_fn p_strncpy_from_user;
 
 static int openat_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	char buf[80];
+	/* 256 而不是原来的 80。
+	 *
+	 * 原来 buf[80] 只留 79 字符，而 Android 应用自己的库路径都很长：
+	 *   /data/app/~~pcjl4oNosekBQ9hY7U6_ow==/com.maple.detect-96qt.../lib/arm64/libmapledetect.so
+	 * 大约 119 字符 —— 被截断后结尾不是 ".so"，下面的后缀判断直接跳过，
+	 * 于是所有 /data/app 下的应用私有库**一条都记不到**，日志里只剩
+	 * 系统库（路径短）。这个盲区正好盖住了我们最想看的那一类。
+	 *
+	 * 256 覆盖绝大多数路径；真超长的会在末尾打 "~" 标记出来，
+	 * 免得又被当成"没有"。
+	 */
+	char buf[256];
 	const char __user *fn = (const char __user *)regs->regs[1];
 	long n;
+	bool trunc = false;
+
+	/* 第一道：只跟踪被显式点名的那个进程。
+	 *
+	 * opentrace 挂在 do_sys_openat2 —— 每次 open 都过的最热路径。
+	 * 不加这层，系统里每个进程的每次 open 都要在这里做一次用户内存
+	 * 拷贝；frida spawn 那种瞬间几千次 open 的场景会把 CPU 拖到看门狗
+	 * 咬死（2026-12-10 实测 kernel_panic + gh-watchdog bite）。
+	 * 加了之后，非目标进程只做一次比较就返回，完全不碰用户内存。 */
+	if (!trace_tgid || current->tgid != trace_tgid)
+		return 0;
+
+	/* 第二道：限流，每秒最多 200 条，防止目标自己刷爆 dmesg */
+	if (time_after(jiffies, trace_window)) {
+		trace_window = jiffies + HZ;
+		trace_budget = 200;
+	}
+	if (trace_budget-- <= 0)
+		return 0;
 
 	if (!fn)
 		return 0;
 
-	n = p_strncpy_from_user(buf, fn, sizeof(buf) - 1);
+	n = p_strncpy_from_user(buf, fn, sizeof(buf) - 2);
 	if (n <= 0)
 		return 0;
+	if (n > (long)sizeof(buf) - 2) {
+		/* 超长：截到这里，末尾标一个 ~ 让人知道不全 */
+		n = sizeof(buf) - 2;
+		trunc = true;
+	}
 	buf[n] = 0;
-	/* 只看 .so，其余一律放过，避免刷屏 */
-	if (n > 3 && buf[n - 3] == '.' && buf[n - 2] == 's' && buf[n - 1] == 'o') {
+	if (trunc)
+		buf[n - 1] = '~';
+
+	/* 只看 .so（或被截断的 ~ 尾巴），其余一律放过，避免刷屏 */
+	if (n > 3 && ((buf[n - 3] == '.' && buf[n - 2] == 's' && buf[n - 1] == 'o') ||
+		      buf[n - 1] == '~')) {
 		pr_info("mymod opentrace: %s\n", buf);
 		atomic64_inc(&n_stat);
 	}
