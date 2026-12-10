@@ -709,9 +709,6 @@ __asm__(
 	 * 靠它的话 ih_abort_thunk 就是未定义符号，insmod 直接 ENOENT。 */
 	IH_THUNK(abort, 7)
 	IH_THUNK(connect, 8)
-	/* proc_create_data：返回 NULL 表示「这个节点不建」。
-	 * 用 SWALLOW 变体，它的语义正好相反：handler 返回非 0 → x0=0 直接 ret。 */
-	IH_THUNK_SWALLOW(proccreate, 9)
 );
 
 /* ---------- 7. inline hook：文本补丁 ---------- */
@@ -833,7 +830,6 @@ void *ih_tgkill_ptr __attribute__((used));
 void *ih_attr_ptr   __attribute__((used));
 void *ih_abort_ptr  __attribute__((used));
 void *ih_connect_ptr __attribute__((used));
-void *ih_proccreate_ptr __attribute__((used));
 
 long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
@@ -843,7 +839,6 @@ long ih_abort_handler(const struct pt_regs *regs);
 long ih_connect_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
 extern void ih_connect_thunk(void);
-extern void ih_proccreate_thunk(void);
 
 /* 影子页入口：定义在文件末尾，这里先声明 */
 static int shadow_arm_at(unsigned long va);
