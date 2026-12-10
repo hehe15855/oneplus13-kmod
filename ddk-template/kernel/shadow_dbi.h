@@ -26,7 +26,8 @@
 
 #define DBI_PAGE_SIZE        4096
 #define DBI_TARGET_INSNS     (DBI_PAGE_SIZE / 4)   /* 1024 */
-#define DBI_GHOST_MAX_INSNS  6144                  /* 最坏展开 6x，留余量 */
+#define DBI_GHOST_SMALL_INSNS 2048                 /* 小档：2 页 = 8KB，够 2x 展开 */
+#define DBI_GHOST_MAX_INSNS  6144                  /* 大档：最坏展开 6x，留余量 */
 #define DBI_PENDING_MAX      512
 
 /* 前向页内跳转的种类 */

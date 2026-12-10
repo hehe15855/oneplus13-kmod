@@ -1725,8 +1725,12 @@ static void hidepro_exit(void)
 #define MC_SHADOW_RANGE 5   /* 影子页区间：arg3 = 起始 VA，arg4 = 页数（1..16） */
 
 /* 多页上限。放这里是因为 prctl 分支要校验页数，而影子页的实现
- * 在文件后半部分 —— 定义晚于使用就编不过。 */
-#define SHADOW_MAX_PAGES 16
+ * 在文件后半部分 —— 定义晚于使用就编不过。
+ *
+ * 64 槽：配合两档分配，常见页只需 12KB（ghost 8KB + 原页 4KB），
+ * 64 页总计约 768KB + 静态结构 64×8KB≈530KB，模块总量可接受。
+ * 覆盖 64 页 = 256KB 代码。 */
+#define SHADOW_MAX_PAGES 64
 
 struct mymod_status {
 	u32 ver;
@@ -3067,7 +3071,7 @@ static int shadow_arm_page(unsigned long va)
 	struct vm_area_struct *vma;
 	unsigned long page;
 	u64 tpl;
-	int ret, slot;
+	int ret, slot, attempt;
 
 	if (shadow_npages >= SHADOW_MAX_PAGES)
 		return -ENOSPC;
@@ -3127,46 +3131,68 @@ static int shadow_arm_page(unsigned long va)
 		return -EINVAL;
 	}
 
-	/* order=3 → 8 个连续页 = 32KB。
+	/* ── 两档分配 ──
 	 *
-	 * 必须给够：DBI 最坏情况会把 1024 条原指令展开成 6144 条
-	 * （ADRP→4×MOVZ/MOVK 这类），也就是 24KB = 6 页。之前传 order=0
-	 * 只给 4KB，而 emit() 按 ghost_cap=6144 条放行，会直接写穿到
-	 * 相邻内核内存 —— 这是内存破坏级 bug，不是性能问题。 */
-	ret = ghost_alloc(current, page, 0x20000000UL, tpl, 3, &shadow_gp[slot]);
-	if (ret) {
-		pr_err(DRV ": shadow: ghost_alloc failed %d\n", ret);
-		return ret;
-	}
+	 * 大多数页的展开率只有 1.0x-1.1x，一律按最坏 6 倍给 32KB 太浪费：
+	 * 64 槽会吃掉 2MB 多，而且每页都要一次 order-3（32KB 连续）分配，
+	 * 内存一碎片就失败。
+	 *
+	 * 所以先给 order=1（8KB = 2048 条），dbi_recompile 返回 -ENOSPC
+	 * 说明装不下，再释放重来、升到 order=3（32KB = 8192 条容量，
+	 * 上限仍按 DBI_GHOST_MAX_INSNS=6144 条，留 2 页余量）。
+	 *
+	 * 效果：常见页从 44KB 降到 12KB，64 槽总计约 768KB。 */
+	for (attempt = 0; attempt < 2; attempt++) {
+		int order = (attempt == 0) ? 1 : 3;
+		u32 cap   = (attempt == 0) ? DBI_GHOST_SMALL_INSNS
+					   : DBI_GHOST_MAX_INSNS;
 
-	shadow_orig[slot] = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!shadow_orig[slot]) {
-		ghost_free(&shadow_gp[slot]);
-		return -ENOMEM;
-	}
-	if (copy_from_user(shadow_orig[slot], (void __user *)page, PAGE_SIZE)) {
-		kfree(shadow_orig[slot]);
-		shadow_orig[slot] = NULL;
-		ghost_free(&shadow_gp[slot]);
-		return -EFAULT;
-	}
+		ret = ghost_alloc(current, page, 0x20000000UL, tpl, order,
+				  &shadow_gp[slot]);
+		if (ret) {
+			pr_err(DRV ": shadow: ghost_alloc(order=%d) failed %d\n",
+			       order, ret);
+			return ret;
+		}
 
-	memset(&shadow_dbi[slot], 0, sizeof(shadow_dbi[slot]));
-	shadow_dbi[slot].target_page = page;
-	shadow_dbi[slot].ghost_page  = shadow_gp[slot].uva;      /* 用户态执行地址 */
-	shadow_dbi[slot].orig        = shadow_orig[slot];
-	shadow_dbi[slot].ghost       = (u32 *)shadow_gp[slot].kva;  /* 内核侧写入口 */
-	/* 8 页 = 32768 字节 = 8192 条指令的实际容量。
-	 * 上限仍设 DBI_GHOST_MAX_INSNS(6144)，留 2 页余量。 */
-	shadow_dbi[slot].ghost_cap   = DBI_GHOST_MAX_INSNS;
+		shadow_orig[slot] = kzalloc(PAGE_SIZE, GFP_KERNEL);
+		if (!shadow_orig[slot]) {
+			ghost_free(&shadow_gp[slot]);
+			return -ENOMEM;
+		}
+		if (copy_from_user(shadow_orig[slot], (void __user *)page,
+				   PAGE_SIZE)) {
+			kfree(shadow_orig[slot]);
+			shadow_orig[slot] = NULL;
+			ghost_free(&shadow_gp[slot]);
+			return -EFAULT;
+		}
 
-	ret = dbi_recompile(&shadow_dbi[slot]);
-	if (ret) {
-		pr_err(DRV ": shadow: dbi_recompile failed %d\n", ret);
-		kfree(shadow_orig[slot]);
-		shadow_orig[slot] = NULL;
-		ghost_free(&shadow_gp[slot]);
-		return ret;
+		memset(&shadow_dbi[slot], 0, sizeof(shadow_dbi[slot]));
+		shadow_dbi[slot].target_page = page;
+		shadow_dbi[slot].ghost_page  = shadow_gp[slot].uva;
+		shadow_dbi[slot].orig        = shadow_orig[slot];
+		shadow_dbi[slot].ghost       = (u32 *)shadow_gp[slot].kva;
+		shadow_dbi[slot].ghost_cap   = cap;
+
+		ret = dbi_recompile(&shadow_dbi[slot]);
+		if (ret == -ENOSPC && attempt == 0) {
+			/* 小档装不下，整页重来换大档 */
+			kfree(shadow_orig[slot]);
+			shadow_orig[slot] = NULL;
+			ghost_free(&shadow_gp[slot]);
+			memset(&shadow_dbi[slot], 0, sizeof(shadow_dbi[slot]));
+			continue;
+		}
+		if (ret) {
+			pr_err(DRV ": shadow: dbi_recompile failed %d (order=%d)\n",
+			       ret, order);
+			kfree(shadow_orig[slot]);
+			shadow_orig[slot] = NULL;
+			ghost_free(&shadow_gp[slot]);
+			return ret;
+		}
+		break;
 	}
 	dbi_report(&shadow_dbi[slot], "arm");
 

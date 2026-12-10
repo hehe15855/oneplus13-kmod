@@ -504,7 +504,13 @@ next:
 			d->ghost[p->ghost_idx] = 0xD503201Fu;  /* 回填失败填 NOP */
 	}
 
-	return 0;
+	/* 有指令没放下（空间不够或编不出来）时返回 -ENOSPC。
+	 *
+	 * 以前这里无条件 return 0，调用方以为编译成功，实际 ghost 里
+	 * 有一段是 NOP 填充 —— 真跑起来到那里就是错的行为或直接崩。
+	 * 现在把失败暴露出去，调用方可以换更大档重试；重试还失败就
+	 * 干脆别装这一页，比装个半成品安全。 */
+	return d->failed ? -ENOSPC : 0;
 }
 
 void dbi_report(const struct dbi_page *d, const char *tag)
