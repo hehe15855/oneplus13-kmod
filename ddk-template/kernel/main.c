@@ -2267,6 +2267,17 @@ static int __init mymod_init(void)
 	 * 不新增任何 /proc 或 /sys 节点。 */
 	/* struct kprobe 没有 registered 成员；errno 本身就是答案：
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
+	/* /proc 目录项过滤：换 inode 的 iterate_shared，全程不碰代码段。
+	 *
+	 * 【这里原来有 bug】hidepro_init 写好了、hidepro_exit 也在 exit 里调了，
+	 * 唯独 init 里从来没有调用 —— 于是 my_filldir / my_iterate_shared 那一整套
+	 * 一直是死代码，一次都没执行过。实测 ls /proc 里 susfs_hide_modules 还在，
+	 * 就是这个原因。 */
+	if (on_hide_proc) {
+		if (hidepro_init())
+			on_hide_proc = false;
+	}
+
 	/* 自己把 /sys/module/mymod 摘掉。
 	 *
 	 * 先看它在不在 sysfs 里：SUSFS 的 hide_modules 也管这一层（虽然实测
