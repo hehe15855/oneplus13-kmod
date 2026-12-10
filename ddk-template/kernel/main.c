@@ -2860,12 +2860,24 @@ static int shadow_set_uxn(struct vm_area_struct *vma, bool exec)
 		pte_unmap_unlock(ptep, ptl);
 		return -EFAULT;
 	}
+	/* 用 set_pte 而不是 set_pte_at。
+	 *
+	 * ARM64 的 set_pte_at 是个大宏，里面会调：
+	 *   contpte_try_fold  → __contpte_try_fold   （连续 PTE 折叠，优化）
+	 *   __sync_icache_dcache                      （icache 同步）
+	 *   mte_sync_tags                             （MTE 标签）
+	 * 这三个符号 GKI 都没导出（实测 /proc/kallsyms 里 __ksymtab_* 计数为 0），
+	 * 模块一引用就 insmod 报 Unknown symbol。之前就是因此把整套影子页停掉。
+	 *
+	 * 但这里改的只是 PTE 的 UXN 权限位，不碰指令内容：
+	 *   - icache 不用同步（没改代码字节）
+	 *   - contpte 折叠只是性能优化，跳过不影响正确性
+	 *   - MTE 标签跟权限位无关
+	 * set_pte（= __set_pte）只写 PTE 值，正好够用。TLB 下面自己 flush。 */
 	if (exec)
-		set_pte_at(vma->vm_mm, shadow.va, ptep,
-			   __pte(pte_val(pte) & ~PTE_UXN));
+		set_pte(ptep, __pte(pte_val(pte) & ~PTE_UXN));
 	else
-		set_pte_at(vma->vm_mm, shadow.va, ptep,
-			   __pte(pte_val(pte) | PTE_UXN));
+		set_pte(ptep, __pte(pte_val(pte) | PTE_UXN));
 	pte_unmap_unlock(ptep, ptl);
 	flush_tlb_mm(vma->vm_mm);
 	return 0;
