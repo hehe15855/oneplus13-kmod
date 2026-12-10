@@ -709,6 +709,9 @@ __asm__(
 	 * 靠它的话 ih_abort_thunk 就是未定义符号，insmod 直接 ENOENT。 */
 	IH_THUNK(abort, 7)
 	IH_THUNK(connect, 8)
+	/* proc_create_data：返回 NULL 表示「这个节点不建」。
+	 * 用 SWALLOW 变体，它的语义正好相反：handler 返回非 0 → x0=0 直接 ret。 */
+	IH_THUNK_SWALLOW(proccreate, 9)
 );
 
 /* ---------- 7. inline hook：文本补丁 ---------- */
@@ -830,6 +833,7 @@ void *ih_tgkill_ptr __attribute__((used));
 void *ih_attr_ptr   __attribute__((used));
 void *ih_abort_ptr  __attribute__((used));
 void *ih_connect_ptr __attribute__((used));
+void *ih_proccreate_ptr __attribute__((used));
 
 long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
@@ -839,6 +843,7 @@ long ih_abort_handler(const struct pt_regs *regs);
 long ih_connect_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
 extern void ih_connect_thunk(void);
+extern void ih_proccreate_thunk(void);
 
 /* 影子页入口：定义在文件末尾，这里先声明 */
 static int shadow_arm_at(unsigned long va);
@@ -1937,6 +1942,78 @@ static struct kretprobe kr_stat = {
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 128,
 };
+/* ---------- 4b. 线程名：吞掉 Frida 的特征 ---------- */
+/*
+ * 依据 B站 @一只勇敢的小佳 的实测（BV1p91zYuERf）：Frida 注入后一定会出现
+ * 这几个线程名，写死在 frida-gum 里，检测方读 /proc/<pid>/task/<tid>/comm 必现：
+ *   gmain        —— 运行主循环
+ *   gdbus        —— 与 server 的通讯
+ *   gum-js-loop  —— 跑 JS
+ *   pool-frida   —— 工作线程池
+ *
+ * 他那边是魔改 Frida 源码改名；我们不动 Frida，在 comm 读取处替换。
+ * 做法和 on_status 改 TracerPid 完全一样：kretprobe 拿 seq_file，
+ * 返回前把刚写进去那段就地改掉。长度必须保持一致。
+ */
+static bool on_comm_hide = true;
+
+static const char *const frida_comm[] = {
+	"gmain", "gdbus", "gum-js-loop", "pool-frida",
+};
+
+static int comm_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
+	return 0;
+}
+
+static int comm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+	struct seq_file *m = s->m;
+	size_t start, len, n, i, k;
+
+	if (!on_comm_hide || !m || !m->buf)
+		return 0;
+	if (m->count <= s->old_count || s->old_count >= m->size)
+		return 0;
+
+	start = (m->count < s->old_count) ? 0 : s->old_count;
+	len = m->count - start;
+	if (!len)
+		return 0;
+
+	n = len;
+	while (n && (m->buf[start + n - 1] == '\n'))
+		n--;
+	if (!n)
+		return 0;
+
+	for (k = 0; k < ARRAY_SIZE(frida_comm); k++) {
+		if (strlen(frida_comm[k]) != n)
+			continue;
+		if (memcmp(m->buf + start, frida_comm[k], n))
+			continue;
+		/* 同长度替换成内核里常见的普通线程名字形（x 填充最不容易撞上真名） */
+		for (i = 0; i < n; i++)
+			m->buf[start + i] = 'x';
+		atomic64_inc(&n_stat);
+		break;
+	}
+	return 0;
+}
+
+static struct kretprobe kr_comm = {
+	.kp.symbol_name = "comm_show",
+	.entry_handler = comm_entry,
+	.handler = comm_ret,
+	.data_size = sizeof(struct seq_state),
+	.maxactive = 64,
+};
+
 static struct kretprobe kr_tcp = {
 	.kp.symbol_name = "tcp4_seq_show",
 	.entry_handler = tcp_entry,
@@ -2055,7 +2132,9 @@ static void disarm_all(void)
 	struct kprobe *all[] = {
 		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr, &kp_connect, &kp_connect6,
 	};
-	struct kretprobe *rets[] = { &kr_stat, &kr_tcp, &kr_tcp6, &kr_unix };
+	struct kretprobe *rets[] = {
+		&kr_stat, &kr_tcp, &kr_tcp6, &kr_unix, &kr_comm,
+	};
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(all); i++)
@@ -2187,6 +2266,10 @@ static int __init mymod_init(void)
 	if (on_status && arm_ret(&kr_stat)) {
 		soft_fail++;
 		on_status = false;
+	}
+	if (on_comm_hide && arm_ret(&kr_comm)) {
+		soft_fail++;
+		on_comm_hide = false;
 	}
 	if (on_tcp && arm_ret(&kr_tcp)) {
 		soft_fail++;
@@ -2484,6 +2567,7 @@ static void load_config(void)
 			else if (!strcmp(k, "on_hidepro")) on_hidepro = (v[0] == '1');
 			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
 			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
+			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
 			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
 			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
 			else if (!strcmp(k, "allow_uid")) {
