@@ -1,12 +1,12 @@
 name: Build Kernel Module
 
+# 只在手动触发时跑。
+#
+# 这条流水线要 clone GKI 内核并编译整个 vmlinux 来生成 Module.symvers，
+# 20-30 分钟；而下一步 Use device symbol CRCs 立刻用设备符号表覆盖它，
+# 编出来的东西一行都用不上。build-ddk.yml 用预构建的 DDK 镜像，2 分钟出同样产物。
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'src/**'
-      - 'ddk-template/**'
-      - '.github/workflows/**'
 
 jobs:
   build:
