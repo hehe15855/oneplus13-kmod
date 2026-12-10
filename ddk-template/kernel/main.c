@@ -2047,6 +2047,56 @@ static void disarm_all(void)
 			unregister_kretprobe(rets[i]);
 }
 
+/* ── 运行中归属看护 ────────────────────────────────────────
+ *
+ * arm() 只管安装那一刻。真正的冲突在之后：mymod 先装上，LinYu 后装，
+ * 它会把我们的 brk 覆盖成自己的跳转。这时候 kprobe 已经不可能命中，
+ * 但我们毫不知情 —— 用户看到的是一层"装上了"、实际不工作的钩子。
+ *
+ * 每 5 秒看一眼。发现入口不再是 brk 就往 dmesg 打一条新的 handover 行，
+ * 面板读 dmesg 就能看到实时状态。
+ *
+ * 刻意不撤销、不 unregister：撤销要写回指令，正好踩掉对方刚打上的补丁，
+ * 那是这里最不该做的事。让位 = 停手，不是把人家推开。
+ */
+static struct delayed_work ho_watch;
+static bool ho_watch_on;
+static char ho_lost_last[120];
+
+static bool kp_still_ours(struct kprobe *kp)
+{
+	if (!kp->addr)
+		return true;
+	return (READ_ONCE(*(u32 *)kp->addr) & 0xFFE0001Fu) == 0xD4200000u;
+}
+
+static void ho_watch_fn(struct work_struct *w)
+{
+	struct kprobe *all[] = {
+		&kp_maps, &kp_kill, &kp_tkill, &kp_tgkill, &kp_attr,
+		&kp_connect, &kp_connect6,
+	};
+	char lost[120] = "";
+	int i;
+
+	(void)w;
+	for (i = 0; i < ARRAY_SIZE(all); i++) {
+		struct kprobe *kp = all[i];
+
+		if (!kp->addr || kp_still_ours(kp))
+			continue;
+		if (lost[0])
+			strlcat(lost, ",", sizeof(lost));
+		strlcat(lost, kp->symbol_name, sizeof(lost));
+	}
+	/* 只在清单变化时报一次。5 秒一刷会把 dmesg 冲没了。 */
+	if (lost[0] && strcmp(lost, ho_lost_last)) {
+		strlcpy(ho_lost_last, lost, sizeof(ho_lost_last));
+		pr_info("mymod handover: %s (lost after load)\n", lost);
+	}
+	schedule_delayed_work(&ho_watch, 5 * HZ);
+}
+
 static int __init mymod_init(void)
 {
 	load_config();
@@ -2206,6 +2256,14 @@ static int __init mymod_init(void)
 	 * 0 = 装上了，负数 = 失败原因（-2 ENOENT / -22 EINVAL / ...）。 */
 	/* 让位清单：有谁被别的模块占了入口。用户态（load.sh → 面板）读这一行。 */
 	pr_info("mymod handover: %s\n", ho_skipped[0] ? ho_skipped : "none");
+
+	/* 装完之后继续盯：别人后装会覆盖我们的入口，那时 kprobe 已经失效，
+	 * 只有这里能发现。inline 模式不适用（入口本来就不是 brk）。 */
+	if (!on_ihook) {
+		INIT_DELAYED_WORK(&ho_watch, ho_watch_fn);
+		schedule_delayed_work(&ho_watch, 5 * HZ);
+		ho_watch_on = true;
+	}
 	pr_debug("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
 		(ih_kill.installed + ih_tkill.installed + ih_tgkill.installed + ih_attr.installed),
 		kp_kill_err, kp_tkill_err, kp_tgkill_err, kp_attr_err,
@@ -2217,6 +2275,11 @@ static int __init mymod_init(void)
 
 static void __exit mymod_exit(void)
 {
+	if (ho_watch_on) {
+		cancel_delayed_work_sync(&ho_watch);
+		ho_watch_on = false;
+	}
+
 	shadow_disarm();
 
 	/* 先把 /proc 的 fops 还原，再动别的 */
