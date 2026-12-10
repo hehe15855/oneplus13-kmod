@@ -71,17 +71,30 @@ static inline u16 dbi_map(const struct dbi_page *d, u32 tidx)
 	return (tidx < DBI_TARGET_INSNS) ? d->offset_map[tidx] : 0;
 }
 
-/* target VA → ghost VA。命中返回 true。 */
+/* target VA → ghost VA。命中返回 true。
+ *
+ * 额外保护：如果这条指令在重编译时失败被填了 NOP，
+ * 跳过去会执行 NOP 然后滑到下一条 —— 行为完全错。
+ * 编译失败的页不允许 arm（见 dbi_recompile 的返回值），
+ * 但这里再挡一层：offset_map 指向的内容是 NOP 时返回 false，
+ * 让调用方走原 do_mem_abort（保持原始异常语义，不静默改变行为）。 */
 static inline bool dbi_translate(const struct dbi_page *d, u64 target_pc, u64 *out)
 {
 	u64 off;
+	u16 gidx;
 
 	if (!d->ghost_count || target_pc < d->target_page)
 		return false;
 	off = target_pc - d->target_page;
 	if (off >= DBI_PAGE_SIZE)
 		return false;
-	*out = d->ghost_page + (u64)d->offset_map[off >> 2] * 4;
+	gidx = d->offset_map[off >> 2];
+	/* 目标指令被填 NOP（编译失败占位）→ 不跳转 */
+	if (gidx < d->ghost_count && d->ghost &&
+	    d->ghost[gidx] == 0xD503201Fu &&
+	    d->orig[off >> 2] != 0xD503201Fu)
+		return false;
+	*out = d->ghost_page + (u64)gidx * 4;
 	return true;
 }
 

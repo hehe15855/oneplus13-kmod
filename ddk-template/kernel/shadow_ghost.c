@@ -129,28 +129,51 @@ static unsigned long find_hole(struct mm_struct *mm, unsigned long near,
 
 	mmap_read_lock(mm);
 
-	/* 从 near 往上找 */
-	for (; addr + need < near + range; addr += PAGE_SIZE) {
+	/* 从 near 往上找。
+	 *
+	 * find_vma 返回的是"起始地址 >= addr 的第一个 VMA"，找不到**不等于**
+	 * 这里是空洞 —— 也可能是整个地址空间的高位（stack 之上、vvar/vdso
+	 * 附近）。原来 if (!vma) break 之后直接 return addr，会在从未映射的
+	 * 区域硬插一个可执行可写页，把目标进程内存布局打乱。
+	 *
+	 * 正确做法：找到空洞必须满足两件事：
+	 *   1. 当前 addr 落在某个 VMA 的 vm_end 之后（prev 已越过）
+	 *   2. 到下一个 VMA 的 vm_start 之间的空隙 >= need
+	 * 上方没有 VMA 时，用 mm->mmap_base 作为上界，不允许越过它。 */
+	for (; addr + need < near + range; ) {
 		vma = find_vma(mm, addr);
-		if (!vma)
-			break;                      /* 上方没有 VMA，可用 */
+		if (!vma) {
+			/* 上方再没有任何 VMA：只有在 mmap_base 之下的空洞才可用 */
+			if (addr >= mm->mmap_base)
+				break;                  /* 越过 mmap_base，不可用 */
+			if (mm->mmap_base - addr >= need) {
+				mmap_read_unlock(mm);
+				return addr;
+			}
+			break;
+		}
 		if (addr < vma->vm_start) {
-			/* 这个洞在 addr 和 vma->vm_start 之间 */
+			/* 空洞：addr .. vma->vm_start */
 			if (vma->vm_start - addr >= need) {
 				mmap_read_unlock(mm);
 				return addr;
 			}
-			addr = vma->vm_end - 1;     /* 跳过这个 VMA */
+		}
+		/* addr 落在 VMA 内或空洞不够：跳到该 VMA 末尾继续 */
+		if (vma->vm_end <= addr) {
+			/* 防御：vm_end 不前进会死循环 */
+			addr += PAGE_SIZE;
 			continue;
 		}
-		addr = vma->vm_end - 1;
+		addr = vma->vm_end;
 	}
 
-	/* 往下找 */
-	for (addr = (near & PAGE_MASK); addr > 0x10000 && addr + range > near; addr -= PAGE_SIZE) {
+	/* 往下找：同样不能只看 !vma */
+	for (addr = (near & PAGE_MASK); addr > 0x10000 && addr + range > near; ) {
 		vma = find_vma(mm, addr);
 		if (!vma) {
-			if (addr > need) {
+			/* addr 下方没有任何 VMA：空洞是 [0x10000, addr) */
+			if (addr - 0x10000 >= need) {
 				mmap_read_unlock(mm);
 				return addr - need;
 			}
@@ -165,6 +188,12 @@ static unsigned long find_hole(struct mm_struct *mm, unsigned long near,
 		if (hi > lo && hi - lo >= need) {
 			mmap_read_unlock(mm);
 			return lo;
+		}
+		if (vma->vm_start >= addr) {
+			if (addr <= PAGE_SIZE)
+				break;
+			addr -= PAGE_SIZE;
+			continue;
 		}
 		addr = vma->vm_start;
 	}

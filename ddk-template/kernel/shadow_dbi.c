@@ -114,6 +114,14 @@ static int enc_tbz(u32 insn, s64 delta, u32 *out)
  */
 static int emit_mov_imm64(u32 insns[4], u32 rd, u64 imm)
 {
+	/* 标准写法：找到第一个非零 16 位块用 MOVZ 起头（自带 LSL 移位，
+	 * 其它位自动清零），之后所有非零块用 MOVK 填。
+	 *
+	 * 原实现在"跳过零块但没 started"的分支里会漏发起头指令，
+	 * 最后兜底 MOVZ Xd,#0 —— 目标地址直接变 0，ghost 里往空指针读。
+	 *
+	 * 这里不再跳零块：第一个非零块 MOVZ，其后每块都 MOVK（包括零块，
+	 * 零块 MOVK 也是合法的，只是多一条指令，换正确性）。 */
 	int n = 0;
 	int shift;
 	bool started = false;
@@ -122,22 +130,9 @@ static int emit_mov_imm64(u32 insns[4], u32 rd, u64 imm)
 		u16 chunk = (u16)((imm >> shift) & 0xFFFFu);
 		u32 hw = (u32)(shift / 16);
 
-		if (chunk == 0 && started)
-			continue;                /* 中间零块跳过 */
-		if (chunk == 0 && !started) {
-			/* 还没开始就遇到零块：如果后面全是零，最后兜底 */
-			if ((imm >> (shift + 16)) == 0 && shift > 0)
-				break;
-			if ((imm >> (shift + 16)) == 0 && shift == 0)
-				break;
-			/* 前面有非零块，跳过这个零块 */
-			continue;
-		}
-
-		/* chunk 连到前一块 => 必须用 MOVK，但中间不能跳过：
-		 * 若当前块和前一个已 emit 块不连续，用一次 MOVZ 重新起头
-		 * 会破坏已装高位，所以这里统一用 MOVZ 起头 + 后续 MOVK。 */
 		if (!started) {
+			if (chunk == 0 && shift < 48)
+				continue;            /* 低位的零块可以安全跳过（还没起头） */
 			/* MOVZ Xd, #chunk, LSL #(hw*16) */
 			insns[n++] = 0xD2800000u | (hw << 21) |
 				     ((u32)chunk << 5) | (rd & 0x1Fu);
@@ -220,6 +215,11 @@ static int recomp_ldr_lit(struct dbi_page *d, u32 insn, u64 orig_pc, int pass)
 
 	/* 目标必须在同一页内才能安全换成绝对地址读取；
 	 * 页外的话它仍然可读（那个页没打 UXN），但地址要算对。 */
+	/* target 可能落在任何页（.rodata 常在别的页）。
+	 * 这里直接读那个绝对地址是合法的（UXN 只拦执行不拦读），
+	 * 但地址必须算得出来；算不出来就返回失败，不硬编。 */
+	if (rt == 31)              /* XZR/WZR 不能当地址寄存器用 */
+		return -EINVAL;
 	n = emit_mov_imm64(seq, rt, target);
 	if (n < 0)
 		return n;
