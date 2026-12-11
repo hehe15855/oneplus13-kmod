@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.42
-versionCode=116
+version=7.43
+versionCode=117
 author=local
 description=v7.22: 修覆盖安装硬重启两处——kobject 卸载前加回 sysfs（免 kernfs Oops）+ load.sh 只在 EEXIST 时 rmmod

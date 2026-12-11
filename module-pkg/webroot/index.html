@@ -273,18 +273,22 @@ function say(t, cls){
  * 都不影响 atob 的结果，所以这条最稳。
  * cat 只作为 base64 不可用时的兜底，那时再手工还原转义。 */
 function readCfg(){
-  return sh("base64 " + DIR + "/config 2>/dev/null").then(function(r){
+  /* 真正的原因（真机实测 2026-12-11）：管理器只把 stdout 的**最后一行**
+   * 交给页面。所以 cat 只读到 config 的最后一行 protect_pid=0（显示 1 行），
+   * base64 默认 76 列换行、最后一行是尾部那段的 base64，解出来就是
+   * "ect_pid=0"（显示 2 行）。所有"读不到"的怪象都是这一条。
+   *
+   * 对策：让命令只输出**一行**——base64 之后接 tr -d '\n' 把换行删掉，
+   * 这样"最后一行"就是全部内容。兜底 cat 也改成分隔符单行。 */
+  return sh("base64 " + DIR + "/config 2>/dev/null | tr -d '\n'").then(function(r){
     var b = out(r).replace(/\s+/g, "");
     var t = "";
     try { t = atob(b); } catch (e) { t = ""; }
     if (t && t.indexOf("=") >= 0)
       return { txt: t, via: "base64", shape: Object.prototype.toString.call(r) };
-    return sh("cat " + DIR + "/config 2>/dev/null").then(function(r2){
-      var c = out(r2);
-      if (c.indexOf("\\n") >= 0)
-        c = c.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n")
-             .replace(/\\r/g, "\n").replace(/\\t/g, "\t");
-      return { txt: c, via: "cat", shape: Object.prototype.toString.call(r2) };
+    return sh("tr '\n' ';' < " + DIR + "/config 2>/dev/null").then(function(r2){
+      var c = out(r2).replace(/;+$/, "").split(";").join("\n");
+      return { txt: c, via: "tr", shape: Object.prototype.toString.call(r2) };
     });
   }).catch(function(){ return { txt: "", via: "none", shape: "error" }; });
 }
