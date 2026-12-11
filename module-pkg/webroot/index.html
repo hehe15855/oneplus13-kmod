@@ -159,12 +159,37 @@ function goBack(){
   try { window.close(); } catch (e) {}
 }
 
+/* ksu.exec 有两种形态，必须都认：
+ *   回调式：ksu.exec(cmd, options, function(errno, stdout, stderr){...})
+ *   返回式：ksu.exec(cmd) 直接给字符串，或给 Promise
+ *
+ * 以前只认返回式。回调式管理器下命令照常执行、但返回值恒为空 ——
+ * 表现就是两个 bug：
+ *   1. 面板读不到 config，开关全按默认值显示（影子页明明是 1 却显示关）
+ *   2. 保存时读不到旧配置，没有输入框的键（allow_uid / hide_ports）被删掉
+ * 从 7.37 起两种都支持。 */
 function sh(cmd){
-  if (window.ksu && ksu.exec) {
-    try { return Promise.resolve(ksu.exec(cmd)); }
-    catch (e) { return Promise.reject(e); }
-  }
-  return Promise.reject(new Error("没有 ksu.exec：请用 KernelSU / SukiSU 管理器打开本页面"));
+  return new Promise(function(resolve, reject){
+    var k = (typeof window !== 'undefined') ? window.ksu : null;
+    if (!k || !k.exec) {
+      reject(new Error("没有 ksu.exec：请用 KernelSU / SukiSU 管理器打开本页面"));
+      return;
+    }
+    var settled = false;
+    function ok(v){ if (!settled) { settled = true; resolve(v == null ? "" : v); } }
+    function bad(e){ if (!settled) { settled = true; reject(e); } }
+
+    try {
+      if (k.exec.length >= 3) {                 /* 回调式 */
+        k.exec(cmd, '{}', function(errno, stdout){ ok(stdout); });
+        setTimeout(function(){ ok(""); }, 2500); /* 没回调也别把界面卡死 */
+        return;
+      }
+      var r = k.exec(cmd);                       /* 返回式 */
+      if (r && typeof r.then === 'function') { r.then(ok, bad); return; }
+      ok(r);
+    } catch (e) { bad(e); }
+  });
 }
 
 // 把 ksu.exec 的各种返回形态统一成字符串
@@ -190,6 +215,9 @@ function say(t, cls){
 function loadCfg(){
   sh("cat " + DIR + "/config 2>/dev/null").then(function(r){
     var txt = out(r);
+    // 读不到就别装作读到了 —— 下面显示的是默认值，不是真实状态
+    if (!txt || txt.indexOf("=") < 0)
+      say("读不到 config（管理器没把输出返回给页面），下面显示的是默认值，不代表实际状态", "bad");
     var map = {};
     txt.split("\n").forEach(function(l){
       var m = l.match(/^\s*([a-z_]+)\s*=\s*(\S+)\s*$/);
