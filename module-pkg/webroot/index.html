@@ -373,17 +373,20 @@ function loadStatus(){
  * 白名单里，frida 客户端连 38888 会被自己的 connect 层挡下来。
  * 现在 DEFAULTS 兜住全部 20 个键：读 config 失败也一定写全。 */
 function saveCfg(){
-  var readP;
-  try { readP = sh("cat " + DIR + "/config 2>/dev/null"); }
-  catch (e) { readP = Promise.resolve(""); }
-
-  readP.then(function(r){ return out(r); })
-       .catch(function(){ return ""; })
-       .then(function(txt){
+  readCfg().then(function(res){
+    var txt = res.txt;
+    /* 安全闸：读不到现况就不写。
+     * 实测事故：面板读不到配置时会按默认值显示，用户一按保存，
+     * 就把 on_shadow 从 1 写成 0（它的默认值是 false），功能被
+     * 自己关掉。宁可让他先修读取通道，也不许盲写。 */
+    if (!txt || txt.indexOf("=") < 0) {
+      say("读不到现有配置（" + res.via + "），为免把开关写成默认值，这次不保存。请先修好读取通道。", "bad");
+      return;
+    }
     var cur = {};
     Object.keys(DEFAULTS).forEach(function(k){ cur[k] = DEFAULTS[k]; });
 
-    String(txt || "").split("\n").forEach(function(l){
+    txt.split("\n").forEach(function(l){
       var m = l.match(/^\s*([a-z_]+)\s*=\s*(\S+)\s*$/);
       if (m) cur[m[1]] = m[2];
     });
@@ -414,8 +417,8 @@ function saveCfg(){
       .then(function(){
         var tries = 0;
         function verify(){
-          return sh("cat " + DIR + "/config").then(function(r){
-            if (out(r).indexOf("uid_min=") >= 0) return true;
+          return readCfg().then(function(v){
+            if (v.txt && v.txt.indexOf("uid_min=") >= 0) return true;
             if (++tries >= 3) return false;
             return new Promise(function(res){
               setTimeout(function(){ res(verify()); }, 200);
