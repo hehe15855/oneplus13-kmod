@@ -268,6 +268,13 @@ function say(t, cls){
 function loadCfg(){
   sh("cat " + DIR + "/config 2>/dev/null").then(function(r){
     var txt = out(r);
+    /* 有些管理器把 stdout 做过 JSON 转义再交给页面：换行是字面的两个
+     * 字符 \ 和 n，不是真换行。不还原的话 split("\n") 只有 1 行，
+     * 下面那条 ^key=val$ 正则一条也匹配不上，所有开关就都走了默认值
+     * —— 表现就是 config 明明是 on_shadow=1，面板却显示关。 */
+    if (txt.indexOf("\\n") >= 0)
+      txt = txt.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n")
+               .replace(/\\r/g, "\n").replace(/\\t/g, "\t");
     // 把实际用的通道显示出来，读不到时也一眼看得出卡在哪
     var ci = document.getElementById("chaninfo");
     if (ci) {
@@ -277,7 +284,8 @@ function loadCfg(){
            "，返回值 " + shape + "，内容 " + JSON.stringify(txt).slice(0, 60) +
            " —— 下面显示的是默认值，不是真实状态")
         : ("当前：" + (EXEC_MODE === "cb" ? "回调式" : "返回式") +
-           "，已读到 " + txt.split("\n").length + " 行（返回值 " + shape + "）");
+           "，已读到 " + txt.split("\n").length + " 行（返回值 " + shape +
+           "）前 40 字：" + JSON.stringify(txt.slice(0, 40)));
     }
     if (!txt || txt.indexOf("=") < 0)
       say("读不到 config（管理器没把输出返回给页面），下面显示的是默认值，不代表实际状态", "bad");
