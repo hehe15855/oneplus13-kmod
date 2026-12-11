@@ -94,6 +94,7 @@ button:active{opacity:.75}
     <label class="sw"><input type="checkbox" id="log_hits"><span></span></label></div>
   <div class="row"><div class="n"><b>uid 阈值</b><i>只有 uid 大于等于这个值的进程才过滤。默认 10000 —— 安卓 App 的 uid 从这里起算，system 和 root 在下面，不会被误伤。别低于 10000。</i></div>
     <input class="num" type="number" id="uid_min" min="0" max="99999" step="1" value="10000"></div>
+  <div class="row"><div class="n"><b>读取通道</b><i id="chaninfo">未探测（点『重新读取』）—— 这一行说明面板能不能拿到命令输出：能显示“回调式/返回式”才代表读到了真实配置。</i></div></div>
   <div class="row"><div class="n"><b>受保护 PID</b><i>kill / tkill / tgkill / sched_getattr 这几条探活钩子只对这个 PID 生效，别的进程不受影响。0 = 不指定，钩子上报但不动手。这个值在 prctl(MC_HIDEPID) 之外也能直接从 config 写。</i></div>
     <input class="num" type="number" id="protect_pid" min="0" max="999999" step="1" value="0"></div>
   <div class="row"><div class="n"><b>受保护进程名</b><i>做探活拦截时要认作"自己人"的进程名，逗号分隔。frida server 改成 fs18 后，原来的特征名单（frida/gum-js/xposed…）一个都不命中，kill 探活就会被放行 —— 这里必须写实际用的名字。</i></div>
@@ -168,6 +169,35 @@ function goBack(){
  *   1. 面板读不到 config，开关全按默认值显示（影子页明明是 1 却显示关）
  *   2. 保存时读不到旧配置，没有输入框的键（allow_uid / hide_ports）被删掉
  * 从 7.37 起两种都支持。 */
+/* 命令执行通道：两种形态都试，哪个真能拿到输出就固定用哪个。
+ *
+ *   回调式：ksu.exec(cmd, options, cb(errno, stdout, stderr))
+ *   返回式：ksu.exec(cmd) 直接返回字符串或 Promise
+ *
+ * 以前靠 exec.length 猜，实测这条不可靠（管理器里的 exec 常是包装过的，
+ * length 不等于真实参数个数）。现在改成运行时探测：
+ *   第一次调用先走回调；900ms 内没回调、或回调给的输出来是 null，
+ *   就改走返回式；两边都拿不到才报"通道失败"。
+ * 探测结果会显示在面板「读取通道」那一行，方便一眼看出卡在哪。 */
+var EXEC_MODE = null;   /* null=未探测  'cb'=回调式  'ret'=返回式  'fail'=都失败 */
+
+function execTry(cmd, useCb, done){
+  var k = window.ksu, fired = false;
+  function once(v){ if (!fired) { fired = true; done(v); } }
+  try {
+    if (useCb) {
+      k.exec(cmd, {}, function(errno, stdout){ once(stdout == null ? "" : String(stdout)); });
+      setTimeout(function(){ once(null); }, 900);
+      return;
+    }
+    var r = k.exec(cmd);
+    if (r && typeof r.then === "function")
+      r.then(function(v){ once(v == null ? "" : String(v)); }, function(){ once(null); });
+    else
+      once(r == null ? "" : String(r));
+  } catch (e) { once(null); }
+}
+
 function sh(cmd){
   return new Promise(function(resolve, reject){
     var k = (typeof window !== 'undefined') ? window.ksu : null;
@@ -175,20 +205,20 @@ function sh(cmd){
       reject(new Error("没有 ksu.exec：请用 KernelSU / SukiSU 管理器打开本页面"));
       return;
     }
-    var settled = false;
-    function ok(v){ if (!settled) { settled = true; resolve(v == null ? "" : v); } }
-    function bad(e){ if (!settled) { settled = true; reject(e); } }
-
-    try {
-      if (k.exec.length >= 3) {                 /* 回调式 */
-        k.exec(cmd, '{}', function(errno, stdout){ ok(stdout); });
-        setTimeout(function(){ ok(""); }, 2500); /* 没回调也别把界面卡死 */
-        return;
-      }
-      var r = k.exec(cmd);                       /* 返回式 */
-      if (r && typeof r.then === 'function') { r.then(ok, bad); return; }
-      ok(r);
-    } catch (e) { bad(e); }
+    function viaRet(){
+      execTry(cmd, false, function(v){
+        if (v === null) { EXEC_MODE = "fail"; reject(new Error("管理器没有把命令输出返回给页面")); }
+        else { EXEC_MODE = "ret"; resolve(v); }
+      });
+    }
+    if (EXEC_MODE === "cb")  { execTry(cmd, true, function(v){ v === null ? viaRet() : resolve(v); }); return; }
+    if (EXEC_MODE === "ret") { viaRet(); return; }
+    if (EXEC_MODE === "fail"){ viaRet(); return; }
+    /* 首次：先回调 */
+    execTry(cmd, true, function(v){
+      if (v !== null) { EXEC_MODE = "cb"; resolve(v); }
+      else viaRet();
+    });
   });
 }
 
@@ -215,7 +245,13 @@ function say(t, cls){
 function loadCfg(){
   sh("cat " + DIR + "/config 2>/dev/null").then(function(r){
     var txt = out(r);
-    // 读不到就别装作读到了 —— 下面显示的是默认值，不是真实状态
+    // 把实际用的通道显示出来，读不到时也一眼看得出卡在哪
+    var ci = document.getElementById("chaninfo");
+    if (ci) {
+      ci.textContent = (!txt || txt.indexOf("=") < 0)
+        ? "通道失败：管理器没有把命令输出返回给页面（下面显示的是默认值，不是真实状态）"
+        : "当前：" + (EXEC_MODE === "cb" ? "回调式" : "返回式") + "，已读到 " + txt.split("\n").length + " 行";
+    }
     if (!txt || txt.indexOf("=") < 0)
       say("读不到 config（管理器没把输出返回给页面），下面显示的是默认值，不代表实际状态", "bad");
     var map = {};
