@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.43
-versionCode=117
+version=7.44
+versionCode=118
 author=local
-description=v7.22: 修覆盖安装硬重启两处——kobject 卸载前加回 sysfs（免 kernfs Oops）+ load.sh 只在 EEXIST 时 rmmod
+description=v7.44: 热路径预筛（readdir 首字节判数字、has_sus 首字符比）+ 看护退避 5s→60s、unbound 不绑核 + 15 个只读开关 __read_mostly

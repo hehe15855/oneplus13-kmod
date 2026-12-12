@@ -23,6 +23,8 @@
 #include <linux/uidgid.h>
 #include <linux/atomic.h>
 #include <linux/percpu.h>
+#include <linux/jump_label.h>
+#include <linux/workqueue.h>
 #include <linux/jiffies.h>
 #include <linux/string.h>
 #include <linux/kobject.h>
@@ -46,14 +48,18 @@
 
 #define DRV "mymod"
 
-static bool on_maps = true;
-static bool on_status = true;
-static bool on_tcp = true;
+static bool on_maps __read_mostly = true;
+static bool on_status __read_mostly = true;
+static bool on_tcp __read_mostly = true;
 
 /* opentrace 的开关与状态。
  * 必须声明在 prctl 处理器之前 —— MC_TRACE_PID 分支要用它们，
  * 放到文件后半部分会报 use of undeclared identifier（v7.32 第一次编译就栽在这）。 */
 static bool on_open_trace;
+/* jump label：开关默认关时把热路径上的分支改写成 nop，连读 bool 的内存访问都省掉。
+ * on_open_trace 挂在 openat2 一类高频路径上，用 static_branch 读。 */
+DEFINE_STATIC_KEY_FALSE(mymod_open_trace_key);
+#define OPEN_TRACE_ON()	static_branch_unlikely(&mymod_open_trace_key)
 static pid_t trace_tgid;        /* 0 = 不跟踪任何进程 */
 static unsigned long trace_window;
 static int trace_budget;
@@ -80,12 +86,12 @@ static unsigned int uid_min = 2000;
 static unsigned int allow_uids[8];
 static int allow_uid_n;
 
-static bool on_adb = true;
+static bool on_adb __read_mostly = true;
 
-static bool log_hits;
+static bool log_hits __read_mostly;
 
 /* connect 拦截：挡端口探测 */
-static bool on_connect = true;
+static bool on_connect __read_mostly = true;
 
 static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
 
@@ -205,16 +211,23 @@ enum { SPAN_COMM, SPAN_STATUS, SPAN_TCP, SPAN_UNIX, SPAN_NR };
 static bool has_sus(const char *s, size_t len)
 {
 	int i;
-	if (!s || !len)
+	/* len < 4 不可能命中：sus_tokens 里最短的是 "riru" / "lspd"（4 字节）。
+	 * 往列表里加更短的词时，这里的下限要跟着改。 */
+	if (!s || len < 4)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(sus_tokens); i++) {
 		const char *t = sus_tokens[i];
 		size_t tl = strlen(t), j;
 		if (tl > len)
 			continue;
-		for (j = 0; j + tl <= len; j++)
+		for (j = 0; j + tl <= len; j++) {
+			/* 先比首字节：comm 里绝大多数位置第一次比较就失败，
+			 * 省掉 memcmp 的调用开销和后面几个字节的读取。 */
+			if (s[j] != t[0])
+				continue;
 			if (!memcmp(s + j, t, tl))
 				return true;
+		}
 	}
 	return false;
 }
@@ -486,8 +499,8 @@ static struct kprobe kp_connect6 = {
  *   sched_getattr(pid) —— 调度属性能反推「有人提权在跑」
  * 这里把这两招对自家人掐掉。只有 sig==0 的探活会被拦，真发信号一律放行。
  */
-static bool on_kill = true;
-static bool on_attr = true;
+static bool on_kill __read_mostly = true;
+static bool on_attr __read_mostly = true;
 
 static atomic64_t n_kill, n_tkill, n_tgkill, n_attr;
 
@@ -738,7 +751,7 @@ __asm__(
  *   4) 补丁失败立刻写回原 16 字节；卸载还原失败返回错误、不让卸
  *   5) 跳板内存卸载时 module_memfree，不泄漏
  */
-static bool on_ihook;
+static bool on_ihook __read_mostly;
 
 /* 为什么必须自己摘 /sys/module/mymod：
  *   SUSFS 的 hide_modules 只处理 /proc/modules 和 /proc/kallsyms，
@@ -858,7 +871,7 @@ static void shadow_rollback_to(int start);
 static int  shadow_npages;
 /* 定义在文件后半部分；prctl 的 MC_SHADOW 分支要用它做总开关 */
 extern bool on_shadow_decl(void);
-static bool on_shadow;
+static bool on_shadow __read_mostly;
 static void shadow_disarm(void);
 
 /*
@@ -1448,7 +1461,7 @@ static struct kretprobe kr_unix = {
 };
 
 
-static bool on_hide_proc = true;
+static bool on_hide_proc __read_mostly = true;
 
 /* /proc 目录项与 lookup 那两层。
  *
@@ -1457,7 +1470,7 @@ static bool on_hide_proc = true;
  *   同时 init 正在遍历 /proc，换 i_fop/i_op 会和它抢锁。
  *
  * 代码留着，等懒加载做出来再开。 */
-static bool on_hidepro;
+static bool on_hidepro __read_mostly;
 
 /* ---------- 10b. /proc 目录项过滤（学 kprochide：换 iterate_shared 指针） ---------- */
 /*
@@ -1849,6 +1862,11 @@ static bool name_is_hidden(const char *name, int namlen)
 
 	if (namlen <= 0 || namlen >= (int)sizeof(buf))
 		return false;
+	/* O(1) 快筛：/proc 下绝大多数条目名不是纯数字（cpuinfo、meminfo、vmstat…）。
+	 * 第一个字节不是数字就必然解析不出 pid，直接放行，省掉每项的 memcpy 和
+	 * kstrtoint —— 这条路径在每次 readdir 的每个目录项上都会走。 */
+	if (name[0] < '0' || name[0] > '9')
+		return false;
 	memcpy(buf, name, namlen);
 	buf[namlen] = 0;
 	if (kstrtoint(buf, 10, &pid) || pid <= 0)
@@ -1960,7 +1978,7 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 		/* opentrace 只跟踪一个进程：arg3=0 跟踪调用者自己，1=取消。
 		 * 只允许给自己设，别人替不了 —— 否则任何 App 都能把日志
 		 * 挂到别人身上。 */
-		if (!on_open_trace)
+		if (!OPEN_TRACE_ON())
 			return -EPERM;
 		trace_tgid = arg3 ? 0 : current->tgid;
 		trace_window = 0;
@@ -2028,7 +2046,7 @@ static struct kretprobe kr_stat = {
  * 做法和 on_status 改 TracerPid 完全一样：kretprobe 拿 seq_file，
  * 返回前把刚写进去那段就地改掉。长度必须保持一致。
  */
-static bool on_comm_hide = true;
+static bool on_comm_hide __read_mostly = true;
 
 static const char *const frida_comm[] = {
 	"gmain", "gdbus", "gum-js-loop", "pool-frida",
@@ -2102,7 +2120,7 @@ static struct kretprobe kr_comm = {
  *
  * 两个都用 kretprobe 改 seq_file 输出，和 comm_show 一模一样的套路。
  */
-static bool on_wchan_hide = true;
+static bool on_wchan_hide __read_mostly = true;
 
 static int wchan_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -2435,8 +2453,16 @@ static void disarm_all(void)
  * 刻意不撤销、不 unregister：撤销要写回指令，正好踩掉对方刚打上的补丁，
  * 那是这里最不该做的事。让位 = 停手，不是把人家推开。
  */
+/* 看护节奏：前 12 轮（约 1 分钟）密集，之后每分钟一轮。
+ * 再往后入口要么稳定、要么早被别人占了，没必要更勤。 */
+#define HO_WATCH_BURST	12
+#define HO_WATCH_LONG	(60 * HZ)
+
 static struct delayed_work ho_watch;
 static bool ho_watch_on;
+/* 已经查过几轮。用来做周期性退避：刚加载时最容易被别人覆盖，查得勤；
+ * 稳定后拉长间隔，别在移动端每 5 秒把 CPU 叫醒一次只为读 7 个入口的 4 个字节。 */
+static unsigned int ho_watch_rounds;
 /* 卸载时先置上，work 下次跑完就不再重排。
  * 光靠 cancel_delayed_work_sync 不够稳：它要等 work 跑完，而 work 末尾
  * 无条件 schedule_delayed_work，靠内核的 WORK_OFFQ_CANCELING 兜底。
@@ -2480,7 +2506,23 @@ static void ho_watch_fn(struct work_struct *w)
 		strlcpy(ho_lost_last, lost, sizeof(ho_lost_last));
 		pr_info("mymod handover: %s (lost after load)\n", lost);
 	}
-	schedule_delayed_work(&ho_watch, 5 * HZ);
+
+	/* 一个 kprobe 都没装上（全走了 inline hook）：这条看护没有对象，
+	 * 直接停掉，不再重排。 */
+	{
+		int any = 0;
+		for (i = 0; i < ARRAY_SIZE(all); i++)
+			if (all[i]->addr) { any = 1; break; }
+		if (!any)
+			return;
+	}
+
+	/* 退避：前 HO_WATCH_BURST 轮 5 秒一查（刚加载这段时间最可能被覆盖），
+	 * 之后降到 HO_WATCH_LONG。移动端上长期 5 秒一唤醒是纯耗电——
+	 * 每次只为 7 个入口各读 4 字节。 */
+	ho_watch_rounds++;
+	queue_delayed_work(system_unbound_wq, &ho_watch,
+			   ho_watch_rounds <= HO_WATCH_BURST ? 5 * HZ : HO_WATCH_LONG);
 }
 
 static int __init mymod_init(void)
@@ -2706,7 +2748,8 @@ static int __init mymod_init(void)
 	 * 只有这里能发现。inline 模式不适用（入口本来就不是 brk）。 */
 	if (!on_ihook) {
 		INIT_DELAYED_WORK(&ho_watch, ho_watch_fn);
-		schedule_delayed_work(&ho_watch, 5 * HZ);
+		ho_watch_rounds = 0;
+		queue_delayed_work(system_unbound_wq, &ho_watch, 5 * HZ);
 		ho_watch_on = true;
 	}
 	pr_debug("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
@@ -2865,7 +2908,7 @@ MODULE_DESCRIPTION("runtime hide: maps/smaps/comm/TracerPid/tcp/tcp6/liveness");
 
 #define SHADOW_EC_IABT_LOWER 0x20u
 
-static bool on_shadow;
+static bool on_shadow __read_mostly;
 
 /* 配置从 /data/adb/modules/mymod/config 读取。
  * 为什么要这样：module_param 会在 /sys/module/<name>/parameters 建 sysfs 组，
@@ -2913,7 +2956,13 @@ static void load_config(void)
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_stat_state")) on_stat_state_hide = (v[0] == '1');
-			else if (!strcmp(k, "on_open_trace")) on_open_trace = (v[0] == '1');
+			else if (!strcmp(k, "on_open_trace")) {
+				on_open_trace = (v[0] == '1');
+				if (on_open_trace)
+					static_branch_enable(&mymod_open_trace_key);
+				else
+					static_branch_disable(&mymod_open_trace_key);
+			}
 			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
 			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
 			else if (!strcmp(k, "allow_uid")) {
