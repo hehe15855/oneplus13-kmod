@@ -1322,6 +1322,31 @@ static int ihook_init(void)
 	}
 	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
 	if (log_hits) DRV_LOG("ihook: patch_text=%px, installing\n", p_patch_text);
+
+	/* 跳板还要四个内核符号，必须和 p_patch_text 一样在这里显式查。
+	 *
+	 * 【2026-12-13 真因】这四个指针从声明起（986-989 行）就没被赋过值，
+	 * 而 ih_install 第一句就是 h->tramp = p_module_alloc(PAGE_SIZE) ——
+	 * NULL 调用，PC 跳到地址 0，整机立刻崩。历史上级「ihook 恒 0/4」
+	 * 时 patch 从没真生效，所以这条路径从没走到；p_patch_text 那个
+	 * bug 一修，patch 真跑起来，这里就第一次被踩中。
+	 *
+	 * 缺任何一个符号就干净地退回 kprobe —— 宁可不装 inline hook，
+	 * 也绝不能带一个 NULL 指针进 ih_install。 */
+	if (!p_module_alloc)
+		p_module_alloc = (void *)my_lookup_name("module_alloc");
+	if (!p_module_memfree)
+		p_module_memfree = (void *)my_lookup_name("module_memfree");
+	if (!p_set_memory_x)
+		p_set_memory_x = (void *)my_lookup_name("set_memory_x");
+	if (!p_set_memory_nx)
+		p_set_memory_nx = (void *)my_lookup_name("set_memory_nx");
+	if (!p_module_alloc || !p_module_memfree ||
+	    !p_set_memory_x || !p_set_memory_nx) {
+		DRV_LOG("ihook: trampoline symbols missing (alloc=%px free=%px x=%px nx=%px), staying on kprobe\n",
+			p_module_alloc, p_module_memfree, p_set_memory_x, p_set_memory_nx);
+		return 0;
+	}
 	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
 		ok++;
 	if (!ih_install(&ih_tkill,  &ih_tkill_ptr,  "__arm64_sys_tkill",         (void *)ih_tkill_thunk))
