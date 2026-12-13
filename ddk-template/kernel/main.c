@@ -49,6 +49,39 @@
 
 #define DRV "mymod"
 
+/* 启动期日志门控：默认关，dmesg 里不留 mymod 的初始化痕迹。
+ * 为什么：dmesg 是第三条泄漏通道（实测能 grep 到 3 处 mymod）；虽然
+ * dmesg_restrict=1 挡住普通 App，但拿到 root 的检测方一次 dmesg 就全看到。
+ * handover 那几条故意不走这个宏 —— 面板要靠它读状态。 */
+static bool on_log __read_mostly;
+#define DRV_LOG(fmt, ...) \
+	do { if (on_log) pr_info(DRV ": " fmt, ##__VA_ARGS__); } while (0)
+
+/* 计数器：per-CPU 而不是 atomic64。
+ *
+ * 为什么：这些计数器全在热路径上（seq_show 每行、syscall hook 每次命中、
+ * readdir 每项）。atomic64 在多核上反复写同一个缓存行 → cache bouncing，
+ * 是移动端功耗里最隐性的一笔。改成 this_cpu_inc 后是「本核内存加一」，
+ * 无原子前缀、无跨核同步；读的时候（只在 ioctl 里）遍历各核求和。
+ * 代价：各核数据可能瞬时不一致，对这些统计量无所谓。 */
+enum {
+	C_TOTAL, C_MAP, C_COMM, C_STAT, C_TCP, C_ADB,
+	C_CONNECT, C_KILL, C_TKILL, C_TGKILL, C_ATTR, C_HIDEPRO, C_NR
+};
+static DEFINE_PER_CPU(u64, mymod_cnts[C_NR]);
+
+#define CNT_INC(i)	this_cpu_inc(mymod_cnts[i])
+
+static u64 cnt_get(int i)
+{
+	u64 sum = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		sum += per_cpu(mymod_cnts, cpu)[i];
+	return sum;
+}
+
 static bool on_maps __read_mostly = true;
 static bool on_status __read_mostly = true;
 static bool on_tcp __read_mostly = true;
@@ -94,7 +127,7 @@ static bool log_hits __read_mostly;
 /* connect 拦截：挡端口探测 */
 static bool on_connect __read_mostly = true;
 
-static atomic64_t n_map, n_comm, n_stat, n_tcp, n_total, n_adb;
+
 
 static const char *const sus_tokens[] = {
 	"frida", "gum-js", "gum_j", "gumjs", "xposed", "lspd", "riru", "magisk", "zygisk",
@@ -297,7 +330,7 @@ static int __maybe_unused maps_pre(struct kprobe *p, struct pt_regs *regs)
 	struct vm_area_struct *vma = (struct vm_area_struct *)regs->regs[1];
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 
-	atomic64_inc(&n_total);
+	CNT_INC(C_TOTAL);
 	s->vma = NULL;
 	s->file = NULL;
 	s->swapped = false;
@@ -337,7 +370,7 @@ static void __maybe_unused maps_post(struct kprobe *p, struct pt_regs *regs, uns
 	if (s->vma)
 		s->vma->vm_file = s->file;
 	s->swapped = false;
-	atomic64_inc(&n_map);
+	CNT_INC(C_MAP);
 }
 
 /* ---------- 2. comm ---------- */
@@ -379,7 +412,7 @@ static int status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		if (c >= '0' && c <= '9')
 			m->buf[start + i] = '0';
 	}
-	atomic64_inc(&n_stat);
+	CNT_INC(C_STAT);
 	return 0;
 }
 
@@ -423,13 +456,13 @@ static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		e++;			/* 连换行一起切 */
 	m->count = start;
 	(void)e;
-	atomic64_inc(&n_tcp);
+	CNT_INC(C_TCP);
 	return 0;
 }
 
 
 /* connect 段的计数器：它在这个文件里比 kill 段出现得早，单独声明 */
-static atomic64_t n_connect;
+
 
 /* 前向声明：跳转目标定义在 kill 段，这里先用 */
 static noinline __nocfi long stub_econnrefused(void *a);
@@ -477,7 +510,7 @@ static int connect_pre(struct kprobe *p, struct pt_regs *regs)
 	if (!port_is_hidden(port))
 		return 0;
 
-	atomic64_inc(&n_connect);
+	CNT_INC(C_CONNECT);
 	/* 对调用方等价于「这个端口没有服务在听」 */
 	instruction_pointer_set(regs, (unsigned long)stub_econnrefused);
 	return 1;
@@ -503,7 +536,7 @@ static struct kprobe kp_connect6 = {
 static bool on_kill __read_mostly = true;
 static bool on_attr __read_mostly = true;
 
-static atomic64_t n_kill, n_tkill, n_tgkill, n_attr;
+
 
 /* ---------- 跳转目标 ----------
  *
@@ -593,7 +626,7 @@ static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 	if ((int)r->regs[1] != 0)
 		return 0;
 
-	atomic64_inc(&n_kill);
+	CNT_INC(C_KILL);
 	instruction_pointer_set(regs, (unsigned long)stub_esrch);
 	return 1;	/* 不单步、不进 post，函数体直接跳过 */
 }
@@ -613,7 +646,7 @@ static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
 	if ((int)r->regs[1] != 0)
 		return 0;
 
-	atomic64_inc(&n_tkill);
+	CNT_INC(C_TKILL);
 	instruction_pointer_set(regs, (unsigned long)stub_esrch);
 	return 1;
 }
@@ -634,7 +667,7 @@ static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
 	if ((int)r->regs[2] != 0)
 		return 0;
 
-	atomic64_inc(&n_tgkill);
+	CNT_INC(C_TGKILL);
 	instruction_pointer_set(regs, (unsigned long)stub_esrch);
 	return 1;
 }
@@ -653,7 +686,7 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 	if ((pid_t)r->regs[0] != protect_pid)
 		return 0;
 
-	atomic64_inc(&n_attr);
+	CNT_INC(C_ATTR);
 	instruction_pointer_set(regs, (unsigned long)stub_esrch);
 	return 1;
 }
@@ -1045,7 +1078,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	}
 	memcpy(h->backup, h->target, 16);
 	if (ih_already_hooked(h->backup)) {
-		pr_info(DRV ": %s is taken by others, step aside\n", sym);
+		DRV_LOG("%s is taken by others, step aside\n", sym);
 		ho_note(sym);
 		return -EBUSY;
 	}
@@ -1135,7 +1168,7 @@ static void ih_remove(struct ihook *h)
 		if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u && cur[2] == own_lo) {
 			ih_write4(h->target, h->backup);
 		} else {
-			pr_info(DRV ": ihook at %px: taken over by others, skip restore\n",
+			DRV_LOG("ihook at %px: taken over by others, skip restore\n",
 				h->target);
 		}
 	}
@@ -1194,7 +1227,7 @@ long ih_connect_handler(const struct pt_regs *regs)
 
 	port = ntohs(hdr[1]);
 	if (port_is_hidden(port)) {
-		atomic64_inc(&n_connect);
+		CNT_INC(C_CONNECT);
 		return -ECONNREFUSED;
 	}
 	return 0;
@@ -1210,7 +1243,7 @@ long ih_kill_handler(const struct pt_regs *regs)
 		return 0;
 	if (!vpid_is_ours((pid_t)r->regs[0]))
 		return 0;
-	atomic64_inc(&n_kill);
+	CNT_INC(C_KILL);
 	return -ESRCH;
 }
 
@@ -1224,7 +1257,7 @@ long ih_tkill_handler(const struct pt_regs *regs)
 		return 0;
 	if (!vpid_is_ours((pid_t)r->regs[0]))
 		return 0;
-	atomic64_inc(&n_kill);
+	CNT_INC(C_KILL);
 	return -ESRCH;
 }
 
@@ -1238,7 +1271,7 @@ long ih_tgkill_handler(const struct pt_regs *regs)
 		return 0;
 	if (!vpid_is_ours((pid_t)r->regs[1]))
 		return 0;
-	atomic64_inc(&n_kill);
+	CNT_INC(C_KILL);
 	return -ESRCH;
 }
 
@@ -1250,7 +1283,7 @@ long ih_attr_handler(const struct pt_regs *regs)
 		return 0;
 	if (!vpid_is_ours((pid_t)r->regs[0]))
 		return 0;
-	atomic64_inc(&n_attr);
+	CNT_INC(C_ATTR);
 	return -ESRCH;
 }
 
@@ -1284,11 +1317,11 @@ static int ihook_init(void)
 	if (!p_patch_text)
 		p_patch_text = (void *)my_lookup_name("aarch64_insn_patch_text");
 	if (!p_patch_text) {
-		pr_info(DRV ": ihook: aarch64_insn_patch_text not found, staying on kprobe\n");
+		DRV_LOG("ihook: aarch64_insn_patch_text not found, staying on kprobe\n");
 		return 0;
 	}
 	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
-	if (log_hits) pr_info(DRV ": ihook: patch_text=%px, installing\n", p_patch_text);
+	if (log_hits) DRV_LOG("ihook: patch_text=%px, installing\n", p_patch_text);
 	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
 		ok++;
 	if (!ih_install(&ih_tkill,  &ih_tkill_ptr,  "__arm64_sys_tkill",         (void *)ih_tkill_thunk))
@@ -1341,7 +1374,7 @@ static int ihook_exit(void)
 
 			if (cur[0] != 0x58000050u || cur[1] != 0xd61f0200u ||
 			    cur[2] != own_lo) {
-				pr_info(DRV ": ihook %s taken over, skip restore\n", h->sym);
+				DRV_LOG("ihook %s taken over, skip restore\n", h->sym);
 				h->installed = false;
 				bti_reguard(&h->g_target);
 				bti_reguard(&h->g_tramp);
@@ -1430,7 +1463,7 @@ static int unix_post_common(struct seq_file *m, size_t start, size_t len)
 	m->count = start;
 	if (m->buf && start < m->size)
 		m->buf[start] = 0;
-	atomic64_inc(&n_adb);
+	CNT_INC(C_ADB);
 	return 1;
 }
 
@@ -1512,7 +1545,7 @@ static path_put_fn  p_path_put;
 
 /* 这两个实现挂在文件后半段（pid 表在 1318、词表匹配在 1437），
  * my_filldir 在前，必须先声明 —— 少了就是 implicit declaration。 */
-static atomic64_t n_hidepro;   /* 定义在 hide_pids 那段，my_filldir 先用到 */
+
 
 static bool pid_in_table(pid_t pid);
 static bool name_is_hidden(const char *name, int namlen);
@@ -1564,7 +1597,7 @@ static int my_iterate_shared(struct file *file, struct dir_context *ctx)
 	r = proc_fops_bak->iterate_shared(file, &m.ctx);
 	/* pos 必须同步回去，否则 ls 会从头重来、无限循环 */
 	ctx->pos = m.ctx.pos;
-	atomic64_inc(&n_hidepro);
+	CNT_INC(C_HIDEPRO);
 	return r;
 }
 
@@ -1822,14 +1855,14 @@ static long m_status(unsigned long uarg)
 		   (on_adb ? 128u : 0u) |
 		   (on_hide_proc ? 256u : 0u) |
 		   ((ih_patch_arr && on_ihook) ? 512u : 0u);
-	st.n_map = atomic64_read(&n_map);
-	st.n_comm = atomic64_read(&n_comm);
-	st.n_stat = atomic64_read(&n_stat);
-	st.n_tcp = atomic64_read(&n_tcp);
-	st.n_kill = atomic64_read(&n_kill);
-	st.n_attr = atomic64_read(&n_attr);
-	st.n_adb = atomic64_read(&n_adb);
-	st.n_hidepro = atomic64_read(&n_hidepro);
+	st.n_map = cnt_get(C_MAP);
+	st.n_comm = cnt_get(C_COMM);
+	st.n_stat = cnt_get(C_STAT);
+	st.n_tcp = cnt_get(C_TCP);
+	st.n_kill = cnt_get(C_KILL);
+	st.n_attr = cnt_get(C_ATTR);
+	st.n_adb = cnt_get(C_ADB);
+	st.n_hidepro = cnt_get(C_HIDEPRO);
 	st.ihook_cnt = (ih_kill.installed ? 1u : 0u) + (ih_tkill.installed ? 1u : 0u) +
 		       (ih_tgkill.installed ? 1u : 0u) + (ih_attr.installed ? 1u : 0u);
 	{
@@ -2038,7 +2071,7 @@ long __maybe_unused ih_filldir_handler(const struct pt_regs *regs)
 		return 0;
 	if (!name_is_hidden(name, namlen))
 		return 0;
-	atomic64_inc(&n_hidepro);
+	CNT_INC(C_HIDEPRO);
 	return 1;
 }
 
@@ -2059,74 +2092,6 @@ __asm__(
 	IH_THUNK(prctl, 5)
 	IH_THUNK_SWALLOW(filldir, 6)
 );
-
-/* ---------- /proc 根条目隐藏 ----------
- *
- * readdir 过滤只挡"列目录"，挡不住直接 open("/proc/xxx") —— 那条路径上
- * filldir 根本不参与。LinYu 的做法是 hook proc_create_data，命中就不让建。
- * 这里用 kretprobe：entry 里拷一份 name + parent，ret 时命中就 remove_proc_entry。
- * 只在配置里写了 proc_hide= 才生效（默认空 = 什么都不做）。
- */
-static char proc_hide_buf[96];
-
-static bool proc_name_hidden(const char *name)
-{
-	const char *p = proc_hide_buf;
-	size_t n;
-
-	if (!name || !p[0])
-		return false;
-	n = strlen(name);
-	if (!n)
-		return false;
-	while (*p) {
-		const char *q = p;
-
-		while (*q && *q != ',')
-			q++;
-		if ((size_t)(q - p) == n && !memcmp(p, name, n))
-			return true;
-		p = *q ? q + 1 : q;
-	}
-	return false;
-}
-
-struct proc_name {
-	char name[64];
-	struct proc_dir_entry *parent;
-};
-
-static int proc_create_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct proc_name *s = (struct proc_name *)ri->data;
-	const char *name = (const char *)regs->regs[0];
-
-	s->parent = (struct proc_dir_entry *)regs->regs[2];
-	strscpy(s->name, name ? name : "", sizeof(s->name));
-	return 0;
-}
-
-static int proc_create_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct proc_name *s = (struct proc_name *)ri->data;
-
-	/* x0 是新建的 proc_dir_entry*；命中黑名单就立刻删掉，
-	 * 对外表现为"这个条目建不起来"，而不是"建了又消失"。 */
-	if (regs->regs[0] && proc_name_hidden(s->name)) {
-		remove_proc_entry(s->name, s->parent);
-		atomic64_inc(&n_hidepro);
-	}
-	return 0;
-}
-
-/* ---------- 注册 ---------- */
-static struct kretprobe kr_proc_create = {
-	.kp.symbol_name = "proc_create_data",
-	.entry_handler = proc_create_entry,
-	.handler = proc_create_ret,
-	.data_size = sizeof(struct proc_name),
-	.maxactive = 32,
-};
 
 static struct kretprobe kr_stat = {
 	.kp.symbol_name = "proc_pid_status",
@@ -2198,7 +2163,7 @@ static int comm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		/* 同长度替换成内核里常见的普通线程名字形（x 填充最不容易撞上真名） */
 		for (i = 0; i < n; i++)
 			m->buf[start + i] = 'x';
-		atomic64_inc(&n_stat);
+		CNT_INC(C_STAT);
 		break;
 	}
 	return 0;
@@ -2256,7 +2221,7 @@ static int wchan_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		m->buf[start] = '0';
 		m->buf[start + 1] = '\n';
 		m->count = start + 2;
-		atomic64_inc(&n_stat);
+		CNT_INC(C_STAT);
 	}
 	return 0;
 }
@@ -2308,7 +2273,7 @@ static int stat_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 			if (c == 'T' || c == 't') {
 				m->buf[i + 1] = 'S';
-				atomic64_inc(&n_stat);
+				CNT_INC(C_STAT);
 			}
 		}
 		break;
@@ -2400,7 +2365,7 @@ static int openat_pre(struct kprobe *p, struct pt_regs *regs)
 	if (n > 3 && ((buf[n - 3] == '.' && buf[n - 2] == 's' && buf[n - 1] == 'o') ||
 		      buf[n - 1] == '~')) {
 		pr_info("mymod opentrace: %s\n", buf);
-		atomic64_inc(&n_stat);
+		CNT_INC(C_STAT);
 	}
 	return 0;
 }
@@ -2510,7 +2475,7 @@ static int arm(struct kprobe *kp)
 	void *a = (void *)my_lookup_name(kp->symbol_name);
 
 	if (a && entry_taken_by_other(a)) {
-		pr_info(DRV ": %s is taken by others, step aside\n", kp->symbol_name);
+		DRV_LOG("%s is taken by others, step aside\n", kp->symbol_name);
 		ho_note(kp->symbol_name);
 		return 0;	/* 让位算成功，不占 crit_fail，不影响模块加载 */
 	}
@@ -2531,7 +2496,7 @@ static void disarm_all(void)
 	};
 	struct kretprobe *rets[] = {
 		&kr_stat, &kr_tcp, &kr_tcp6, &kr_unix, &kr_comm,
-		&kr_wchan, &kr_statstate, &kr_proc_create,
+		&kr_wchan, &kr_statstate,
 	};
 	int i;
 
@@ -2560,14 +2525,22 @@ static void disarm_all(void)
 #define HO_WATCH_BURST	12
 #define HO_WATCH_LONG	(60 * HZ)
 
-static struct delayed_work ho_watch;
+/* 看护定时用 deferrable timer + work，不用 delayed_work。
+ *
+ * 为什么：workqueue 没有 deferrable 选项，delayed_work 到点必叫醒 CPU。
+ * 换成 TIMER_DEFERRABLE 后，CPU 深睡时不会被这条定时器单独唤醒 ——
+ * 等别的系统事件叫醒 CPU 时顺带执行。移动端上这是实打实的省电。
+ * timer 回调只 schedule_work，真正的检查（读指令、比较、printk）在 work 里做。 */
+static struct timer_list ho_timer;
+static struct work_struct ho_work;
 static bool ho_watch_on;
 /* 已经查过几轮。用来做周期性退避：刚加载时最容易被别人覆盖，查得勤；
  * 稳定后拉长间隔，别在移动端每 5 秒把 CPU 叫醒一次只为读 7 个入口的 4 个字节。 */
 static unsigned int ho_watch_rounds;
 /* 卸载时先置上，work 下次跑完就不再重排。
- * 光靠 cancel_delayed_work_sync 不够稳：它要等 work 跑完，而 work 末尾
- * 无条件 schedule_delayed_work，靠内核的 WORK_OFFQ_CANCELING 兜底。
+ * 现在退出路径是 del_timer_sync + cancel_work_sync 成对：前者保证不再有新
+ * work 入队，后者等已在跑的那个结束。但这个标志仍要留着 —— work 可能在
+ * del_timer 之前就被 schedule 了，进来时靠它立即返回，不再重排定时器。
  * 实际遇到过 rmmod 卡住、gh-watchdog 超时硬重启（ramoops 里
  * "Process Name: rmmod" + "Causing a PCOM Apps Watchdog bite"）。
  * 自己加标志，路径是确定的。 */
@@ -2577,12 +2550,27 @@ static char ho_lost_last[120];
  * do_el0_brk64 的 dispatcher，而我们的 kprobe 全靠 BRK 陷入分发 ——
  * 一旦被换，kprobe 会静默失效，入口检查（kp_still_ours）看不出来。 */
 static bool ho_brk_replaced;
+/* do_el0_brk64 的地址只查一次。kallsyms 查找是遍历 5.8 万条符号，
+ * 放看护循环里每 60 秒查一遍纯属浪费。查到就记住；查不到（某些内核
+ * 叫 do_el0_brk）也记住这次结果，不再重复查。 */
+static void *ho_brk_addr;
+/* 地址只查一次，之后每轮只读指令判断是否被换。
+ * 分开两个标志：查过（不管成败）和查到。否则符号不存在时会每轮重查。 */
+static bool ho_brk_lookup_done;
 
 static bool kp_still_ours(struct kprobe *kp)
 {
 	if (!kp->addr)
 		return true;
 	return (READ_ONCE(*(u32 *)kp->addr) & 0xFFE0001Fu) == 0xD4200000u;
+}
+
+/* timer 到点只做一件事：把检查丢给 work。真正的活（读指令、比较、
+ * printk）不在硬/软中断上下文里做。 */
+static void ho_timer_fn(struct timer_list *t)
+{
+	(void)t;
+	schedule_work(&ho_work);
 }
 
 static void ho_watch_fn(struct work_struct *w)
@@ -2624,8 +2612,13 @@ static void ho_watch_fn(struct work_struct *w)
 	 * 那是两个模块一起废。
 	 */
 	if (!ho_brk_replaced) {
-		void *brk = (void *)my_lookup_name("do_el0_brk64");
+		void *brk;
 
+		if (!ho_brk_lookup_done) {
+			ho_brk_addr = (void *)my_lookup_name("do_el0_brk64");
+			ho_brk_lookup_done = true;
+		}
+		brk = ho_brk_addr;
 		if (brk) {
 			u32 i0 = READ_ONCE(*(u32 *)brk);
 			bool native = ((i0 & 0xFFE0001Fu) != 0xD4200000u) &&
@@ -2652,8 +2645,13 @@ static void ho_watch_fn(struct work_struct *w)
 	 * 之后降到 HO_WATCH_LONG。移动端上长期 5 秒一唤醒是纯耗电——
 	 * 每次只为 7 个入口各读 4 字节。 */
 	ho_watch_rounds++;
-	queue_delayed_work(system_unbound_wq, &ho_watch,
-			   ho_watch_rounds <= HO_WATCH_BURST ? 5 * HZ : HO_WATCH_LONG);
+	/* 重排前必须再查一次 stop。
+	 * exit 可能在函数开头那个检查点之后才置位 —— 那时这次 work 已经越过
+	 * 检查点继续往下走了。这里不查，就会在模块卸载后留下一个还活着的
+	 * timer：到期时 ho_timer_fn 访问已释放的模块内存，直接崩。 */
+	if (!ho_watch_stop)
+		mod_timer(&ho_timer, jiffies +
+			  (ho_watch_rounds <= HO_WATCH_BURST ? 5 * HZ : HO_WATCH_LONG));
 }
 
 static int __init mymod_init(void)
@@ -2724,12 +2722,6 @@ static int __init mymod_init(void)
 	 * 挂载 debugfs 后 /sys/kernel/debug/kprobes/list 里一条条列得清清楚楚。
 	 * 现在开关为 false 就一个都不注册，列表是空的。
 	 */
-	/* /proc 条目拦截：只在配置里给了 proc_hide= 才装，默认不占挂点 */
-	if (proc_hide_buf[0] && arm_ret(&kr_proc_create)) {
-		pr_info(DRV ": proc_create_data hook failed, /proc entry filter off\n");
-		proc_hide_buf[0] = 0;
-	}
-
 	if (on_status && arm_ret(&kr_stat)) {
 		soft_fail++;
 		on_status = false;
@@ -2751,13 +2743,13 @@ static int __init mymod_init(void)
 	if (on_open_trace) {
 		p_strncpy_from_user = (strncpy_from_user_fn)my_lookup_name("strncpy_from_user");
 		if (!p_strncpy_from_user) {
-			pr_info(DRV ": open trace: strncpy_from_user not found, disabled\n");
+			DRV_LOG("open trace: strncpy_from_user not found, disabled\n");
 			on_open_trace = false;
 		} else if (arm(&kp_openat)) {
-			pr_info(DRV ": open trace: do_sys_openat2 hook failed, disabled\n");
+			DRV_LOG("open trace: do_sys_openat2 hook failed, disabled\n");
 			on_open_trace = false;
 		} else {
-			pr_info(DRV ": open trace armed (.so only)\n");
+			DRV_LOG("open trace armed (.so only)\n");
 		}
 	}
 	if (on_tcp && arm_ret(&kr_tcp)) {
@@ -2884,9 +2876,10 @@ static int __init mymod_init(void)
 	/* 装完之后继续盯：别人后装会覆盖我们的入口，那时 kprobe 已经失效，
 	 * 只有这里能发现。inline 模式不适用（入口本来就不是 brk）。 */
 	if (!on_ihook) {
-		INIT_DELAYED_WORK(&ho_watch, ho_watch_fn);
+		timer_setup(&ho_timer, ho_timer_fn, TIMER_DEFERRABLE);
+		INIT_WORK(&ho_work, ho_watch_fn);
 		ho_watch_rounds = 0;
-		queue_delayed_work(system_unbound_wq, &ho_watch, 5 * HZ);
+		mod_timer(&ho_timer, jiffies + 5 * HZ);
 		ho_watch_on = true;
 	}
 	pr_debug("mymod status: ihook=%d/4 kp_kill=%d kp_tkill=%d kp_tgkill=%d kp_attr=%d on_kill=%d on_attr=%d protect=%s\n",
@@ -2907,13 +2900,17 @@ static void __exit mymod_exit(void)
 	if (kobj_parent_bak && !THIS_MODULE->mkobj.kobj.state_in_sysfs) {
 		int r = kobject_add(&THIS_MODULE->mkobj.kobj, kobj_parent_bak, NULL);
 		if (r)
-			pr_info(DRV ": exit: kobject_add failed (%d), teardown may oops\n", r);
+			DRV_LOG("exit: kobject_add failed (%d), teardown may oops\n", r);
 		kobj_parent_bak = NULL;
 	}
 
 	ho_watch_stop = true;
 	if (ho_watch_on) {
-		cancel_delayed_work_sync(&ho_watch);
+		del_timer_sync(&ho_timer);
+		cancel_work_sync(&ho_work);
+		/* 补删一次：work 若已越过 stop 检查点，会在 cancel 之前重排 timer。
+		 * 只删一次的话这里会漏掉那一刀。 */
+		del_timer_sync(&ho_timer);
 		ho_watch_on = false;
 	}
 
@@ -2951,8 +2948,8 @@ static void __exit mymod_exit(void)
 	disarm_all();
 	if (log_hits)
 		pr_debug(DRV ": masks map=%lld comm=%lld status=%lld tcp=%lld\n",
-			(long long)atomic64_read(&n_map), (long long)atomic64_read(&n_comm),
-			(long long)atomic64_read(&n_stat), (long long)atomic64_read(&n_tcp));
+			(long long)cnt_get(C_MAP), (long long)cnt_get(C_COMM),
+			(long long)cnt_get(C_STAT), (long long)cnt_get(C_TCP));
 }
 
 module_init(mymod_init);
@@ -3091,10 +3088,6 @@ static void load_config(void)
 			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
 			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
-			else if (!strcmp(k, "proc_hide")) {
-				/* 逗号分隔的 /proc 条目名，命中就不让建，如 proc_hide=xxx_hide,yyy */
-				strscpy(proc_hide_buf, v, sizeof(proc_hide_buf));
-			}
 			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_stat_state")) on_stat_state_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_open_trace")) {
@@ -3105,6 +3098,7 @@ static void load_config(void)
 					static_branch_disable(&mymod_open_trace_key);
 			}
 			else if (!strcmp(k, "log_hits")) log_hits = (v[0] == '1');
+			else if (!strcmp(k, "on_log")) on_log = (v[0] == '1');
 			else if (!strcmp(k, "uid_min")) { unsigned int tmp; if (!kstrtouint(v, 10, &tmp)) uid_min = tmp; }
 			else if (!strcmp(k, "allow_uid")) {
 				/* 逗号分隔，最多 8 个：allow_uid=10376,10474 */

@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.45
-versionCode=119
+version=7.47
+versionCode=121
 author=local
-description=v7.45: 死pid惰性清理 + /proc条目拦截(proc_hide) + BRK分发器归属检查
+description=v7.47: 计数器改 per-CPU（去 cache bouncing）+ 看护定时改 TIMER_DEFERRABLE（深睡不被叫醒）
