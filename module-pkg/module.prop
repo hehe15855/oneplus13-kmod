@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.47
-versionCode=121
+version=7.49
+versionCode=123
 author=local
-description=v7.47: 计数器改 per-CPU（去 cache bouncing）+ 看护定时改 TIMER_DEFERRABLE（深睡不被叫醒）
+description=v7.49: 修 inline hook 跳板不保存 x0-x7 的致命 bug（ihook 一开就崩的根因）
