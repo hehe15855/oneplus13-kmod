@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.44
-versionCode=118
+version=7.45
+versionCode=119
 author=local
-description=v7.44: 热路径预筛（readdir 首字节判数字、has_sus 首字符比）+ 看护退避 5s→60s、unbound 不绑核 + 15 个只读开关 __read_mostly
+description=v7.45: 死pid惰性清理 + /proc条目拦截(proc_hide) + BRK分发器归属检查
