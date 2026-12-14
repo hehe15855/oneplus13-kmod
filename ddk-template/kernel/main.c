@@ -956,6 +956,19 @@ static int  shadow_npages;
 static DEFINE_MUTEX(shadow_lock);
 /* 定义在文件后半部分；prctl 的 MC_SHADOW 分支要用它做总开关 */
 extern bool on_shadow_decl(void);
+/* 【2026-12-15 永久禁用】影子页装配在真机上会挂死，且是 Hypervisor 层看门狗
+ * （console-ramoops-0：「gh-watchdog hypervisor: QCAT AppS Watchdog / wdog expired」），
+ * Linux 连 Oops 都来不及报。
+ *
+ * 现场：v7.57 把 prctl 入口接通后，调 prctl(0x4D794D64, 4, va, 0, 0) 触发
+ * shadow_arm_page —— 它一边用 apply_to_page_range 往当前进程页表插 PTE，
+ * 一边用 aarch64_insn_patch_text 改 do_mem_abort 的代码段，而自己就运行在
+ * 被改的那个进程的 syscall 上下文里。两件最危险的事叠在同一个上下文，直接卡死。
+ *
+ * 为什么是「删掉解析」而不是「默认 0」：默认值拦不住 config 里写 1，
+ * 而覆盖安装会保留用户 config（customize.sh），旧值会活下来。
+ * 现在这个变量恒为 false，handler 里 `if (!on_shadow) return -EPERM` 恒成立，
+ * 无论配置写什么、面板怎么点，都进不到装配逻辑。要恢复，必须改代码重编。 */
 static bool on_shadow __read_mostly;
 static void shadow_disarm(void);
 
@@ -3213,7 +3226,6 @@ static void load_config(void)
 			else if (!strcmp(k, "on_hidepro")) on_hidepro = (v[0] == '1');
 			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
 			else if (!strcmp(k, "on_syshide")) on_syshide = (v[0] == '1');
-			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_stat_state")) on_stat_state_hide = (v[0] == '1');

@@ -35,6 +35,14 @@ if [ -f "$INSTALLED/config" ]; then
     && ui_print "- 已保留上一版的 config（用户设置不重置）"
 fi
 
+# 危险开关一次性归零（2026-12-15）。
+# on_shadow 已在代码里永久禁用（解析都删了），但 config 里留个 1 会让面板显示
+# 打开状态、误导人以为能用；on_ihook 改 6 个 syscall 入口 16 字节，收益不确定
+# 而差异比 kprobe 的 4 字节 brk 更显眼，默认退回 0。要用再手动开。
+if [ -f "$MODPATH/config" ]; then
+  sed -i 's/^on_shadow=1$/on_shadow=0/; s/^on_ihook=1$/on_ihook=0/' "$MODPATH/config" 2>/dev/null
+fi
+
 ui_print "- $MODID (arm64)"
 ui_print "- 11 kprobes, on_ihook=0"
 ui_print "- 与 SUSFS 2.4 的 38 个 hook 槽位零交集"

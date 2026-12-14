@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.57
-versionCode=131
+version=7.58
+versionCode=132
 author=local
-description=v7.57: 接通影子页 prctl 入口（thunk 增 x9==1→0 特判）；pcrel 拒绝改 pr_err 便于诊断
+description=v7.58: 影子页永久禁用（页表操作撞 MTE 硬约束，真机 Hypervisor 看门狗）；on_ihook 退回 0
