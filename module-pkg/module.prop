@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.53
-versionCode=127
+version=7.54
+versionCode=128
 author=local
-description=v7.53: protect_comm 默认改 fs19（frida 17.31 配套）；其余同 v7.52
+description=v7.54: 新增 on_syshide（默认 0，不再摘 /sys/module，消除 dmesg 里的 WARN 与模块名泄露）；protect_comm=fs19

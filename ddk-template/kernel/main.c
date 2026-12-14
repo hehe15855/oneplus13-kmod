@@ -1573,6 +1573,15 @@ static struct kretprobe kr_unix = {
 
 
 static bool on_hide_proc __read_mostly = true;
+/* 是否自己摘 /sys/module/<name>。默认关（2026-12-15 改）：
+ * 摘了以后内核 mod_sysfs_teardown 找不到那组 sysfs 条目，会打
+ *   sysfs group 'sections' not found for kobject 'mymod'
+ *   WARNING: CPU: ... sysfs_remove_group
+ * 而 WARN 报告里带一整行 “Modules linked in: ... mymod(O-) ...”，
+ * 等于把藏起来的模块名连同全部模块列表写进 dmesg —— 对“藏干净”是硬泄露。
+ * 关掉它换来 /sys/module/mymod 可见（susfs_guard_lkm 同样可见），
+ * 但 teardown 走正常路径，既无 WARN 也无卸载 Oops。要那层隐藏再开。 */
+static bool on_syshide __read_mostly;
 
 /* /proc 目录项与 lookup 那两层。
  *
@@ -2907,7 +2916,7 @@ static int __init mymod_init(void)
 			 * 一个知道「一加 13 就该 4096」的检测方看到 0 立刻起疑。
 			 *
 			 * 真正该清的是 bit 9 TAINT_WARN：我们自己 kobject_del 引发的那条
-			 * sysfs WARNING 留下的。这个版本已经不再 kobject_del（学 SUSFS），
+			 * sysfs WARNING 留下的。这个版本 on_syshide 默认关（不再 kobject_del），
 			 * 所以以后不会再产生；历史遗留的这一位清掉即可。
 			 *
 			 * 结果：tainted 回到 4096，与没改过的原厂机器完全一致。 */
@@ -2942,7 +2951,7 @@ static int __init mymod_init(void)
 	 * 修好了，我们不重复摘同一个 kobject —— 重复摘会让 exit 时把备份的
 	 * parent 加回一个已经不在树上的节点，那才是真冲突。
 	 * state_in_sysfs 是内核自己维护的真话，比猜谁先谁后可靠。 */
-	if (THIS_MODULE->mkobj.kobj.state_in_sysfs) {
+	if (on_syshide && THIS_MODULE->mkobj.kobj.state_in_sysfs) {
 		/* 卸载时要能加回去：kobject_del 内部会把 kobj->parent 置 NULL 并
 		 * 放掉引用，所以必须在这里先存一份。
 		 *
@@ -2981,9 +2990,10 @@ static int __init mymod_init(void)
 static void __exit mymod_exit(void)
 {
 	/* 把 kobject 加回 sysfs，否则 mod_sysfs_teardown 会空指针 Oops。
-	 * 代价是内核会刷一条 sysfs WARNING、taint bit 9 置脏 —— 但这台机器
-	 * panic_on_warn=0 且 taint 早就是 4608（bit9+bit12），不会因此 panic。
-	 * 崩机比脏一个位严重得多。 */
+	 * 只有 on_syshide=1 摘过才走到这里（kobj_parent_bak 非空即代表摘过）。
+	 * 代价：内核会刷一条 sysfs WARNING、taint bit 9 置脏；panic_on_warn=0
+	 * 不会 panic，但 WARN 正文会列出 “Modules linked in: ... mymod(O-)”，
+	 * 等于自己把模块名写进 dmesg。所以默认 on_syshide=0，这条路不触发。 */
 	if (kobj_parent_bak && !THIS_MODULE->mkobj.kobj.state_in_sysfs) {
 		int r = kobject_add(&THIS_MODULE->mkobj.kobj, kobj_parent_bak, NULL);
 		if (r)
@@ -3172,6 +3182,7 @@ static void load_config(void)
 			else if (!strcmp(k, "on_hide_proc")) on_hide_proc = (v[0] == '1');
 			else if (!strcmp(k, "on_hidepro")) on_hidepro = (v[0] == '1');
 			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
+			else if (!strcmp(k, "on_syshide")) on_syshide = (v[0] == '1');
 			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');

@@ -13,6 +13,7 @@ on_hide_proc=0
 on_hidepro=0
 on_shadow=0
 on_ihook=0
+on_syshide=0
 log_hits=0
 uid_min=2000
 allow_uid=10376,10474
