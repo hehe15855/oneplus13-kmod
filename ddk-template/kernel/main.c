@@ -1134,6 +1134,11 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 		return -ENOSYS;
 	}
 	memcpy(h->backup, h->target, 16);
+	/* 诊断：把入口前 4 条指令打出来。判断能不能装、卡在哪一条，
+	 * 靠猜没用 —— 要看指令本身（adrp/ldr/b/bl/cbz 都是 pcrel）。
+	 * 每条 hook 都打，共 6 条，一次性拿到全部证据。 */
+	pr_err(DRV ": ihook %s @%px inst=[%08x %08x %08x %08x]\n",
+	       sym, h->target, h->backup[0], h->backup[1], h->backup[2], h->backup[3]);
 	if (ih_already_hooked(h->backup)) {
 		DRV_LOG("%s is taken by others, step aside\n", sym);
 		ho_note(sym);
