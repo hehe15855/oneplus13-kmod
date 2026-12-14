@@ -1,14 +1,14 @@
 {
   "module": "mymod",
-  "version": "1.6-ddk",
+  "version": "7.55",
   "build_system": "GitHub Actions + official DDK container",
   "build_workflow": ".github/workflows/build-ddk.yml",
   "ddk_image": "ghcr.io/ylarod/ddk:android15-6.6",
-  "expected_vermagic": "6.6.127-4k-g46a034eca005-dirty SMP preempt mod_unload modversions aarch64",
-  "expected_versions_section_bytes": 0,
-  "ko_size": 49624,
-  "ko_sha256": "d59b4970e582b3ae30b4915 (srcversion only, see artifact)",
+  "vermagic": "6.6.127-4k-g46a034eca005-dirty SMP preempt mod_unload modversions aarch64",
+  "ko_size": 125744,
+  "ko_sha256": "11cda013c243ddfcffdaa0144b342a33c388ec43f7a4d5d119a8fc2ae85d350e",
   "kprobes": 11,
-  "params": 9,
+  "config_keys": 23,
+  "device_kernel_note": "设备 uname 6.6.89-...，ko 按 DDK 的 6.6.127 编；GKI 6.6.x KMI 稳定 + KernelSU 强制加载，实测 insmod rc=0。vermagic 字符串不一致是正常的，不是错包。",
   "susfs_slot_overlap": 0
 }

@@ -91,6 +91,7 @@ if [ -f "$CONF" ]; then
     ensure_key on_hide_proc 0
     ensure_key on_ihook 0
     ensure_key on_syshide 1
+    ensure_key on_log 0
     chmod 600 "$CONF" 2>/dev/null
 fi
 cfgs() {

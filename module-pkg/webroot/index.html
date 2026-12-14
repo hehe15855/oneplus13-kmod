@@ -130,7 +130,7 @@ button:active{opacity:.75}
  * saveCfg 只写 KEYS 里有的键，漏掉就等于每次保存把它们从 config 删掉。
  * 而 on_hide_proc 代码默认 true（危险层），删了就变默认开。
  * 没有对应 input 时 getElementById 返回 null，会写成 0 —— 正是我们要的。 */
-var KEYS = ["on_tcp","on_adb","on_status","on_maps","on_kill","on_attr","on_connect","on_comm_hide","on_wchan_hide","on_stat_state","on_open_trace","on_hidepro","on_shadow","log_hits","on_hide_proc","on_ihook","on_syshide"];
+var KEYS = ["on_tcp","on_adb","on_status","on_maps","on_kill","on_attr","on_connect","on_comm_hide","on_wchan_hide","on_stat_state","on_open_trace","on_hidepro","on_shadow","log_hits","on_hide_proc","on_ihook","on_syshide","on_log"];
 var NUMKEYS = ["uid_min","protect_pid"];
 var STRKEYS = ["protect_comm","allow_uid","hide_ports"];
 var DIR = "/data/adb/modules/mymod";
@@ -148,7 +148,7 @@ var DEFAULTS = {
   on_tcp:"1", on_adb:"1", on_status:"1", on_maps:"1", on_kill:"1", on_attr:"1",
   on_connect:"1", on_comm_hide:"1", on_wchan_hide:"1", on_stat_state:"1",
   on_open_trace:"0", on_hidepro:"0", on_shadow:"0", log_hits:"0",
-  on_hide_proc:"0", on_ihook:"0", on_syshide:"1",
+  on_hide_proc:"0", on_ihook:"0", on_syshide:"1", on_log:"0",
   uid_min:"10000",
   protect_pid:"0",
   protect_comm:"fs19",
