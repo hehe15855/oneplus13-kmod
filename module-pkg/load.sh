@@ -121,8 +121,8 @@ ON_CONNECT=$(cfg on_connect 1)
 ON_HIDEPRO=$(cfg on_hidepro 0)
 ON_SHADOW=$(cfg on_shadow 0)
 ON_LOG=$(cfg log_hits 0)
-UID_MIN=$(cfg uid_min 10000)
-PROTECT=$(cfgs protect_comm fs18)
+UID_MIN=$(cfg uid_min 2000)
+PROTECT=$(cfgs protect_comm fs19)
 
 # v6.2: 模块不再用 module_param（会触发 sysfs warning 暴露模块名）
 # 所有参数由内核模块从 config 文件读，insmod 不传参数。

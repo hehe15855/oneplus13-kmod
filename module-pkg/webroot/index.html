@@ -44,7 +44,7 @@ button:active{opacity:.75}
 <body>
 
 <div class="topbar"><button class="back" onclick="goBack()" aria-label="返回">&#8592;</button><h1>mymod 配置</h1></div>
-<div class="sub">改完点保存 → 重启手机生效（内核模块参数不能热改）</div>
+<div class="sub">改完点保存 → 重载模块或重启生效（内核模块参数不能热改）</div>
 
 <div class="card">
   <h2>隐藏层 · 常用</h2>
@@ -69,7 +69,7 @@ button:active{opacity:.75}
 </div>
 
 <div class="card">
-  <h2>调试痕迹 · v7.16 新增</h2>
+  <h2>调试痕迹</h2>
   <div class="row"><div class="n"><b>线程名过滤</b><i>Frida 注入后必然产生 gmain / gdbus / gum-js-loop / pool-frida 这几个线程，名字写死在 frida-gum 里，检测方读 /proc/&lt;pid&gt;/task/&lt;tid&gt;/comm 一看就知道。开了把它们改成等长的 xxxx。</i></div>
     <label class="sw"><input type="checkbox" id="on_comm_hide"><span></span></label></div>
   <div class="row"><div class="n"><b>wchan 的 ptrace_stop</b><i>被调试的进程，/proc/&lt;pid&gt;/wchan 会显示 ptrace_stop，一眼就是有人在调。开了返回 0。</i></div>
@@ -86,6 +86,8 @@ button:active{opacity:.75}
     <label class="sw"><input type="checkbox" id="on_hidepro"><span></span></label></div>
   <div class="row"><div class="n"><b>影子页（UXN）</b><i>原页字节不动，只翻 PTE 的 UXN 位，执行时跳到 ghost 副本 —— 读到的还是原指令。打开只是放行，真正生效要目标 App 自己调：prctl(0x4D794D64, 4, 页地址, 0, 0)，页地址须 4KB 对齐；区间用 cmd=5，页数 ≤64。返回值 0 才算装上。默认关。</i></div>
     <label class="sw"><input type="checkbox" id="on_shadow"><span></span></label></div>
+  <div class="row"><div class="n"><b>inline hook 通道（ihook）</b><i>影子页要生效，光开上面那个不够 —— prctl 的入口挂在 inline hook 上，这条不开，prctl(0x4D794D64, 4, 页地址, 0, 0) 会落到内核原生实现，返回 EINVAL（参数非法），影子页等于没有入口。filldir 拦截也走这条路。<b>开了要改内核函数入口</b>（__arm64_sys_prctl / filldir64），和 SUSFS、LinYu 抢同一入口时可能装不上；装没装上，看 dmesg 里 ihook 的计数，或重新读取本页的状态。默认关，改完要重载模块。</i></div>
+    <label class="sw"><input type="checkbox" id="on_ihook"><span></span></label></div>
 </div>
 
 <div class="card">
@@ -97,8 +99,8 @@ button:active{opacity:.75}
   <div class="row"><div class="n"><b>读取通道</b><i id="chaninfo">未探测（点『重新读取』）—— 这一行说明面板能不能拿到命令输出：能显示“回调式/返回式”才代表读到了真实配置。</i></div></div>
   <div class="row"><div class="n"><b>受保护 PID</b><i>kill / tkill / tgkill / sched_getattr 这几条探活钩子只对这个 PID 生效，别的进程不受影响。0 = 不指定，钩子上报但不动手。这个值在 prctl(MC_HIDEPID) 之外也能直接从 config 写。</i></div>
     <input class="num" type="number" id="protect_pid" min="0" max="999999" step="1" value="0"></div>
-  <div class="row"><div class="n"><b>受保护进程名</b><i>做探活拦截时要认作"自己人"的进程名，逗号分隔。frida server 改成 fs18 后，原来的特征名单（frida/gum-js/xposed…）一个都不命中，kill 探活就会被放行 —— 这里必须写实际用的名字。</i></div>
-    <input class="num" type="text" id="protect_comm" value="fs18" style="width:140px;flex:0 0 140px;text-align:left"></div>
+  <div class="row"><div class="n"><b>受保护进程名</b><i>做探活拦截时要认作"自己人"的进程名，逗号分隔。frida server 改成 fs19 后，原来的特征名单（frida/gum-js/xposed…）一个都不命中，kill 探活就会被放行 —— 这里必须写实际用的名字。</i></div>
+    <input class="num" type="text" id="protect_comm" value="fs19" style="width:140px;flex:0 0 140px;text-align:left"></div>
   <div class="row"><div class="n"><b>白名单 uid</b><i>这些 uid 即使超过阈值也不拦。本机 DSH 跑在 10376，不加进去它连 38888 会被自己的 connect 层挡住。逗号分隔，最多 8 个。</i></div>
     <input class="num" type="text" id="allow_uid" value="10376,10474" style="width:140px;flex:0 0 140px;text-align:left"></div>
   <div class="row"><div class="n"><b>要藏的端口</b><i>/proc/net/tcp 与 unix 里抹掉的端口，逗号分隔。必须包含 frida server 实际监听的端口（现在是 38888），否则 App 一读就看见。</i></div>
@@ -149,7 +151,7 @@ var DEFAULTS = {
   on_hide_proc:"0", on_ihook:"0",
   uid_min:"10000",
   protect_pid:"0",
-  protect_comm:"fs18",
+  protect_comm:"fs19",
   allow_uid:"10376,10474",
   hide_ports:"27042,27043,38888"
 };
@@ -324,7 +326,7 @@ function loadCfg(){
     });
     STRKEYS.forEach(function(k){
       var el = document.getElementById(k);
-      if (el) el.value = (k in map) ? map[k] : "fs18";
+      if (el) el.value = (k in map) ? map[k] : "fs19";
     });
     loadStatus();
   }).catch(function(e){
@@ -432,7 +434,7 @@ function saveCfg(){
         return verify();
       })
       .then(function(ok){
-        if (ok) say("已保存（" + Object.keys(cur).length + " 个键）。重启后生效。", "ok");
+        if (ok) say("已保存（" + Object.keys(cur).length + " 个键）。要它生效：重载模块（sh /data/adb/modules/mymod/load.sh）或重启。", "ok");
         else say("写入已执行，但读回没看到内容；点『重新读取』确认，别重复点保存。", "bad");
       })
       .catch(function(e){ say("保存失败：" + e.message, "bad"); });

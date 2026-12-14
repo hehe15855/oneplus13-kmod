@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.50
-versionCode=124
+version=7.53
+versionCode=127
 author=local
-description=v7.50: 修 ihook 崩溃真因——p_module_alloc 等四个符号指针从未赋值，NULL 调用直接崩
+description=v7.53: protect_comm 默认改 fs19（frida 17.31 配套）；其余同 v7.52

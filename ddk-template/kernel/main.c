@@ -70,15 +70,41 @@ enum {
 };
 static DEFINE_PER_CPU(u64, mymod_cnts[C_NR]);
 
+/* 【调用约束】CNT_INC 只允许在进程上下文调用。
+ *
+ * arm64 上 this_cpu_inc 展开是 ldr/add/str 三条指令，不是单条原子操作：
+ * 同一 CPU 上如果中断上下文和进程上下文同时加同一个 per-CPU 变量，
+ * 中间的更新会丢一次。丢的只是统计精度，不会崩，但没有意义。
+ *
+ * v7.51 已逐点核过（21 处）：除 maps_pre 的 C_TOTAL 原来在 in_interrupt()
+ * 判断之前、现已挪到门控之后，其余全部位于 uid_is_app() 门控之后
+ * （该函数在中断上下文直接返回 false），或位于 seq_show / readdir / open
+ * 这类只可能在进程上下文执行的路径。新增计数点时按这条自行核对。 */
 #define CNT_INC(i)	this_cpu_inc(mymod_cnts[i])
 
+/* 各核求和。调用方只有 ioctl / 卸载日志，都在进程上下文，不在热路径。
+ *
+ * 【为什么不需要 CPU 热插拔保护】DEFINE_PER_CPU 的静态变量在启动期就按
+ * cpu_possible_mask 一次性分配好，CPU 下线不回收这块内存；for_each_possible_cpu
+ * 走的是只读的 possible 掩码，不会出现野指针，也不会漏掉已下线核的历史计数。
+ * 6.6 里也没有 get_online_cpus() 了，cpus_read_lock() 在这里同样不需要。
+ *
+ * 【为什么要 READ_ONCE】写侧是 this_cpu_inc，读侧可能在别的 CPU 上与它并发。
+ * 对齐的 u64 单次加载不会撕裂，但要防编译器把这次读拆成两次。
+ */
 static u64 cnt_get(int i)
 {
 	u64 sum = 0;
 	int cpu;
 
+	/* 现有三个调用点都是枚举常量，这一句拦不到东西；
+	 * 留着是为了以后有人接了用户态下标：越界读的是 per-CPU 区后面的
+	 * 内核内存，几行比较换掉一次可能的崩，值。 */
+	if (i < 0 || i >= C_NR)
+		return 0;
+
 	for_each_possible_cpu(cpu)
-		sum += per_cpu(mymod_cnts, cpu)[i];
+		sum += READ_ONCE(per_cpu(mymod_cnts, cpu)[i]);
 	return sum;
 }
 
@@ -135,11 +161,11 @@ static const char *const sus_tokens[] = {
 };
 
 /* 保护名单：进程名精确匹配（逗号分隔）。
- * 为什么需要：frida server 为了躲检测会改名（现在叫 fs18），
+ * 为什么需要：frida server 为了躲检测会改名（2026-12-15 起是 fs19，之前是 fs18），
  * sus_tokens 里的特征串一个都不命中，vpid_is_ours() 就认为"不是自己人"，
  * kill 探活直接放行 —— 改名躲了检测方，也躲了自己的模块。
  * 解法：把实际用的名字显式列进来，由 load.sh 从 config 传入。 */
-static char protect_comm_buf[64] = "fs18";
+static char protect_comm_buf[64] = "fs19";
 static char *protect_comm = protect_comm_buf;
 static int protect_pid;
 
@@ -330,12 +356,15 @@ static int __maybe_unused maps_pre(struct kprobe *p, struct pt_regs *regs)
 	struct vm_area_struct *vma = (struct vm_area_struct *)regs->regs[1];
 	struct saved_ctx *s = this_cpu_ptr(&ctx);
 
-	CNT_INC(C_TOTAL);
 	s->vma = NULL;
 	s->file = NULL;
 	s->swapped = false;
 	if (!on_maps || !vma || !uid_is_app())
 		return 0;
+	/* 计数放在门控之后。原来在最前面，那时还没排除 in_interrupt()：
+	 * arm64 上 this_cpu_inc 是 ldr/add/str 三条指令，中断上下文和进程上下文
+	 * 抢同一个 per-CPU 变量就会丢计数。挪下来之后两侧都是进程上下文。 */
+	CNT_INC(C_TOTAL);
 
 	/* 只处理「进程读自己的 maps」。
 	 *
@@ -903,6 +932,16 @@ static void shadow_rollback_to(int start);
 /* 已保护的页数。定义在这里是因为 prctl 分支要读它做回滚起点，
  * 而影子页实现体在文件后半部分。 */
 static int  shadow_npages;
+/* 影子页表的串行化。
+ *
+ * prctl(MC_SHADOW) 对 App 开放，而 shadow_npages / shadow_va_tab / shadow_gp
+ * 是全局的。两个线程同时 arm 会同时读到同一个 slot，把两次 ghost_alloc
+ * 写进同一格：前者泄漏，npages 自增还可能丢更新。
+ * 装配（arm / rollback / disarm）全部在这把锁里做。
+ *
+ * abort handler 在 fault 上下文不能睡，不取这把锁 —— 它靠
+ * smp_load_acquire(shadow_npages) 只读已经发布完的槽位。 */
+static DEFINE_MUTEX(shadow_lock);
 /* 定义在文件后半部分；prctl 的 MC_SHADOW 分支要用它做总开关 */
 extern bool on_shadow_decl(void);
 static bool on_shadow __read_mostly;
@@ -1057,12 +1096,20 @@ static int ih_write4(void *addr, const u32 *insns)
 
 /* 定义在文件末尾的 arm() 旁边；ih_install 里被占时也要记一笔 */
 static void ho_note(const char *sym);
+static int ih_sym_resolve(void);
 
 static int ih_install(struct ihook *h, void **slot, const char *sym, void *replace)
 {
 	u32 patch[4];
 	u32 *t;
 	int i, ret;
+
+	/* 任何入口进 ih_install 之前都必须先过这一关：
+	 * 下面第一句就会解引用 p_module_alloc / p_set_memory_x。 */
+	if (ih_sym_resolve()) {
+		if (log_hits) pr_debug(DRV ": ihook %s: symbols unavailable\n", sym);
+		return -ENOSYS;
+	}
 
 	memset(h, 0, sizeof(*h));
 	h->sym = sym;
@@ -1299,40 +1346,24 @@ static struct ihook ih_prctl_h, ih_fill_h;
 extern void *ih_filldir_ptr;
 extern void ih_filldir_thunk(void);
 
-static int ihook_init(void)
+/* 五个内核符号只在一个地方解析，所有入口共用。
+ *
+ * 【为什么抽出来】v7.50 里 ihook_init 自己查一遍，shadow_arm_page 又只补查了
+ * aarch64_insn_patch_text，没补查 module_alloc 那四个。于是 on_ihook=0（默认）
+ * 而 on_shadow=1 时，影子页那条路会带着 NULL 的 p_module_alloc 进 ih_install，
+ * 第一句 p_module_alloc(PAGE_SIZE) 就是空指针调用 —— PC 跳到 0，
+ * panic_on_oops=1 直接重启。同一类死法换了个入口复发。
+ *
+ * 约定：返回 0 才说明五个符号齐全、ih_patch_arr 可用；
+ * 任何一条缺失返回 -ENOENT，且不留下"半套可用"的状态。
+ *
+ * 注意 ih_patch_arr 只在这里、且在全部检查通过之后才赋值 ——
+ * 让"ih_patch_arr 非 NULL"等价于"符号齐全"，下游不必再各自查一遍。
+ */
+static int ih_sym_resolve(void)
 {
-	int ok = 0;
-
-	if (!on_ihook)
-		return 0;
-	/* 【这里原来有 bug】p_patch_text 是 static 函数指针，只声明、从没赋值。
-	 * 直接把它赋给 ih_patch_arr 等于永远拿到 NULL，于是每次 ihook 都在下面的
-	 * if (!ih_patch_arr) 就返回了 —— 历史上那个「ihook 恒 0/4」不是符号找不到，
-	 * 是根本没去查过。日志写的是 no patch_text，看着像系统限制，其实是
-	 * 自己漏了这一行查找。
-	 *
-	 * aarch64_insn_patch_text 带 __kprobes 标记，kprobe 探针挂不上，所以
-	 * my_lookup_name 的第一跳 kp_lookup 必然失败，会自动落到
-	 * kallsyms_lookup_name 那一跳去拿真实地址。 */
 	if (!p_patch_text)
 		p_patch_text = (void *)my_lookup_name("aarch64_insn_patch_text");
-	if (!p_patch_text) {
-		DRV_LOG("ihook: aarch64_insn_patch_text not found, staying on kprobe\n");
-		return 0;
-	}
-	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
-	if (log_hits) DRV_LOG("ihook: patch_text=%px, installing\n", p_patch_text);
-
-	/* 跳板还要四个内核符号，必须和 p_patch_text 一样在这里显式查。
-	 *
-	 * 【2026-12-13 真因】这四个指针从声明起（986-989 行）就没被赋过值，
-	 * 而 ih_install 第一句就是 h->tramp = p_module_alloc(PAGE_SIZE) ——
-	 * NULL 调用，PC 跳到地址 0，整机立刻崩。历史上级「ihook 恒 0/4」
-	 * 时 patch 从没真生效，所以这条路径从没走到；p_patch_text 那个
-	 * bug 一修，patch 真跑起来，这里就第一次被踩中。
-	 *
-	 * 缺任何一个符号就干净地退回 kprobe —— 宁可不装 inline hook，
-	 * 也绝不能带一个 NULL 指针进 ih_install。 */
 	if (!p_module_alloc)
 		p_module_alloc = (void *)my_lookup_name("module_alloc");
 	if (!p_module_memfree)
@@ -1341,12 +1372,32 @@ static int ihook_init(void)
 		p_set_memory_x = (void *)my_lookup_name("set_memory_x");
 	if (!p_set_memory_nx)
 		p_set_memory_nx = (void *)my_lookup_name("set_memory_nx");
-	if (!p_module_alloc || !p_module_memfree ||
-	    !p_set_memory_x || !p_set_memory_nx) {
-		DRV_LOG("ihook: trampoline symbols missing (alloc=%px free=%px x=%px nx=%px), staying on kprobe\n",
-			p_module_alloc, p_module_memfree, p_set_memory_x, p_set_memory_nx);
+
+	if (!p_patch_text || !p_module_alloc || !p_module_memfree ||
+	    !p_set_memory_x || !p_set_memory_nx)
+		return -ENOENT;
+
+	ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
+	return 0;
+}
+
+static int ihook_init(void)
+{
+	int ok = 0;
+
+	if (!on_ihook)
+		return 0;
+	/* 五个符号一次解析，缺一个就整体退回 kprobe。
+	 * 【v7.51】原来这里自己查一遍、shadow 那边另查一份，两边不同步；
+	 * 现在统一走 ih_sym_resolve()。 */
+	if (ih_sym_resolve()) {
+		DRV_LOG("ihook: symbols missing (patch=%px alloc=%px free=%px x=%px nx=%px), staying on kprobe\n",
+			p_patch_text, p_module_alloc, p_module_memfree,
+			p_set_memory_x, p_set_memory_nx);
 		return 0;
 	}
+	if (log_hits) DRV_LOG("ihook: patch_text=%px, installing\n", p_patch_text);
+
 	if (!ih_install(&ih_kill,   &ih_kill_ptr,   "__arm64_sys_kill",          (void *)ih_kill_thunk))
 		ok++;
 	if (!ih_install(&ih_tkill,  &ih_tkill_ptr,  "__arm64_sys_tkill",         (void *)ih_tkill_thunk))
@@ -1361,11 +1412,6 @@ static int ihook_init(void)
 		if (log_hits) pr_debug(DRV ": connect hook unavailable, port probe stays open\n");
 	}
 
-	/* filldir64 · /proc 目录项过滤。
-	 *
-	 * 地址必须落在内核代码段：kallsyms 里除了 VFS 那个 filldir64，
-	 * 还有 tango32 模块里的同名符号。挂错了直接弄坏目录遍历。
-	 */
 	if (log_hits) pr_debug(DRV ": ihook %d/4 installed\n", ok);
 	return ok;
 }
@@ -1377,13 +1423,20 @@ static int ihook_init(void)
  */
 static int ihook_exit(void)
 {
-	struct ihook *hs[6];
+	struct ihook *hs[7];
 	int bad = 0, i;
 
 	/* 六个都要还原：漏一个，模块卸载后那条补丁就跳进已释放的内存 */
 	hs[0] = &ih_attr;   hs[1] = &ih_tgkill; hs[2] = &ih_tkill;
 	hs[3] = &ih_kill;   hs[4] = &ih_prctl_h; hs[5] = &ih_fill_h;
-	for (i = 0; i < 6; i++) {
+	/* 【v7.51 P0】ih_connect 原来不在这个列表里，本该兜底的
+	 * ih_remove(&ih_connect) 又写在 return 之后，是死代码。结果是：
+	 * on_ihook=1 时 __arm64_sys_connect 前 16 字节被换成 br 到
+	 * ih_connect_thunk，rmmod 后这条补丁留在内核里指着已卸载模块的代码 ——
+	 * 之后任意一次 connect 都跳野地址。而 ihook 这条路径正是唯一真跑通的
+	 * 路径，所以是必踩，不是概率问题。 */
+	hs[6] = &ih_connect;
+	for (i = 0; i < 7; i++) {
 		struct ihook *h = hs[i];
 		u32 safe[4];
 
@@ -1432,7 +1485,6 @@ static int ihook_exit(void)
 		}
 	}
 	return bad;
-	ih_remove(&ih_connect);
 }
 
 /* ---------- 8. 从 /proc/modules 与 /proc/kallsyms 里抹掉自己 ---------- */
@@ -2021,13 +2073,16 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 		}
 
 		{
-			int start = shadow_npages;
+			int start;
+			int rc = 0;
 
+			mutex_lock(&shadow_lock);
+			start = shadow_npages;
 			for (i = 0; i < (int)n; i++) {
-				int rc = shadow_arm_page(arg3 +
+				int r = shadow_arm_page(arg3 +
 						(unsigned long)i * PAGE_SIZE);
 
-				if (rc == 0) {
+				if (r == 0) {
 					ok++;
 					continue;
 				}
@@ -2036,8 +2091,12 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 				 * 调用方会以为整段都护住了，实际漏掉的页照样
 				 * 被校验，等于白做还多了崩溃面。 */
 				shadow_rollback_to(start);
-				return rc;
+				rc = r;
+				break;
 			}
+			mutex_unlock(&shadow_lock);
+			if (rc)
+				return rc;
 		}
 		return ok ? 0 : -EFAULT;
 	}
@@ -2595,6 +2654,9 @@ static bool kp_still_ours(struct kprobe *kp)
 static void ho_timer_fn(struct timer_list *t)
 {
 	(void)t;
+	/* 已经不许再跑的话别再往队列里塞一次，省一次空转。 */
+	if (READ_ONCE(ho_watch_stop))
+		return;
 	schedule_work(&ho_work);
 }
 
@@ -2608,7 +2670,7 @@ static void ho_watch_fn(struct work_struct *w)
 	int i;
 
 	(void)w;
-	if (ho_watch_stop)
+	if (READ_ONCE(ho_watch_stop))
 		return;
 
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
@@ -2674,7 +2736,7 @@ static void ho_watch_fn(struct work_struct *w)
 	 * exit 可能在函数开头那个检查点之后才置位 —— 那时这次 work 已经越过
 	 * 检查点继续往下走了。这里不查，就会在模块卸载后留下一个还活着的
 	 * timer：到期时 ho_timer_fn 访问已释放的模块内存，直接崩。 */
-	if (!ho_watch_stop)
+	if (!READ_ONCE(ho_watch_stop))
 		mod_timer(&ho_timer, jiffies +
 			  (ho_watch_rounds <= HO_WATCH_BURST ? 5 * HZ : HO_WATCH_LONG));
 }
@@ -2929,35 +2991,34 @@ static void __exit mymod_exit(void)
 		kobj_parent_bak = NULL;
 	}
 
-	ho_watch_stop = true;
+	/* 先断源，再等收尾。
+	 *
+	 * 【为什么不再用两次 del_timer_sync】
+	 * del → cancel → del 三连是能用的：唯一会重新武装定时器的地方是
+	 * ho_watch_fn 末尾那个 mod_timer，cancel_work_sync 之前它可能刚好把
+	 * timer 挂回去，所以得补删一次。代价是正确性依赖"第二次一定排在
+	 * cancel 之后"，而 ho_watch_stop 只是一个裸 bool，编译器可以把
+	 * ho_watch_fn 里那两处读合并。
+	 *
+	 * timer_shutdown_sync() 把 timer 标记成已关闭，此后任何 mod_timer
+	 * 都直接返回 0、不再入队 —— 在源头断掉重排，一次删除就够，
+	 * 即使某个 work 还卡在路上，它那次 mod_timer 也是空操作。 */
+	WRITE_ONCE(ho_watch_stop, true);
 	if (ho_watch_on) {
-		del_timer_sync(&ho_timer);
+		timer_shutdown_sync(&ho_timer);
 		cancel_work_sync(&ho_work);
-		/* 补删一次：work 若已越过 stop 检查点，会在 cancel 之前重排 timer。
-		 * 只删一次的话这里会漏掉那一刀。 */
-		del_timer_sync(&ho_timer);
 		ho_watch_on = false;
 	}
 
-	/* 内核的 mod_sysfs_teardown 还要操作这个 kobject，必须加回去。
-	 * 这一下会报一条 sysfs WARNING —— 只在卸载时出现，panic_on_warn=0
-	 * 不影响运行，fgetpriority 一直如此。 */
-	/* 刻意【不】把 kobject 加回去。
+	/* 【注释与代码不一致的旧说法已删】早先这里写着「刻意不加回去，交给
+	 * mod_sysfs_teardown 空操作收尾」，理由是查源码看到 kobject_del 对已摘掉
+	 * 的节点是空操作。但 ramoops 里确实抓到过卸载时
+	 *   mod_sysfs_teardown -> sysfs_remove_group -> kernfs_find_and_get_ns
+	 * 的空指针（Oops 96000006），说明这个内核的 teardown 没有 state_in_sysfs
+	 * 保护。所以当前行为以本函数开头为准：加回去。
 	 *
-	 * 早先这里有 kobject_add，理由是"内核的 mod_sysfs_teardown 还要操作
-	 * 这个 kobject"。查了源码，那个理由是错的：
-	 *
-	 *   mod_sysfs_teardown -> kobject_del(&mod->mkobj.kobj)
-	 *                      -> kobject_put(&mod->mkobj.kobj)
-	 *
-	 *   kobject_del 走 sysfs_remove_dir，里面是 if (kn) { ... }，对已经
-	 *   摘掉的 kobject 是空操作；kobject_put 只是减引用。
-	 *
-	 * 所以加回去并不能让 teardown 更安全，反而在 kobject_add 时让 sysfs
-	 * 发现 attribute group 的状态对不上，每次卸载刷一条 WARNING、把
-	 * taint bit 9 置脏 —— 而 tainted 是任何 App 一条 cat 就能读的。
-	 *
-	 * 现在：init 摘掉，卸载交给 teardown 空操作收尾，全程无 WARN。 */
+	 * 代价是卸载时一条 sysfs WARNING + taint bit 9；panic_on_warn=0，不影响运行。
+	 * 要改回"不加"，必须先在真机确认那条 Oops 不再出现。 */
 
 	shadow_disarm();
 
@@ -3201,6 +3262,7 @@ static unsigned long     shadow_va_tab[SHADOW_MAX_PAGES];
 static atomic64_t        shadow_dbi_hits = ATOMIC64_INIT(0);
 static bool              shadow_sym_ready;
 
+
 /* ── PTE 层：打/清 UXN ── */
 static int shadow_set_uxn(struct vm_area_struct *vma, unsigned long va, bool exec)
 {
@@ -3278,12 +3340,19 @@ long ih_abort_handler(const struct pt_regs *regs)
 	 * 回到 libart 等原库继续执行 —— 这正是旧版缺的那一环。 */
 	{
 		u64 new_pc;
-		int i;
+		int i, np;
 
 		/* 逐槽位找：每个槽位管一页，地址落在谁的区间就交给谁。
 		 * 16 个槽位线性扫一遍，每槽两次比较（区间判断在
 		 * dbi_translate 里），最坏 32 次比较，可忽略。 */
-		for (i = 0; i < shadow_npages; i++) {
+		np = smp_load_acquire(&shadow_npages);
+		for (i = 0; i < np; i++) {
+			/* 归属校验：槽位属于哪个 mm 必须对上。
+			 * 现在的路径下别的进程走不到这里（它那页没打 UXN，
+			 * 不会 fault），但槽位一旦被复用或 arm 失败，没有这一句
+			 * 就会把 PC 改到别人 mm 里的 ghost 页。 */
+			if (current->mm != shadow_gp[i].mm)
+				continue;
 			if (!dbi_translate(&shadow_dbi[i], addr, &new_pc))
 				continue;
 			uregs->pc = new_pc;
@@ -3357,17 +3426,19 @@ static int shadow_arm_page(unsigned long va)
 	page = va & PAGE_MASK;
 
 	/* 已经在保护表里就直接返回，重复 arm 不报错 */
+	mm = current->mm;
+	if (!mm)
+		return -ESRCH;
+
+	/* 去重必须同时比 mm。原来只比 VA，于是另一个进程报同一地址时会
+	 * 静默返回 0 —— 调用方以为保护上了，其实一格都没有。 */
 	{
 		int i;
 
 		for (i = 0; i < shadow_npages; i++)
-			if (shadow_va_tab[i] == page)
+			if (shadow_va_tab[i] == page && shadow_gp[i].mm == mm)
 				return 0;
 	}
-
-	mm = current->mm;
-	if (!mm)
-		return -ESRCH;
 
 	slot = shadow_npages;
 
@@ -3499,14 +3570,22 @@ static int shadow_arm_page(unsigned long va)
 	 *
 	 * 这里单独查一次：符号在 kallsyms 里（实测 1 条），只是没导出
 	 * （__ksymtab 计数 0），所以必须走 my_lookup_name，不能静态引用。 */
-	if (!ih_patch_arr) {
-		if (!p_patch_text)
-			p_patch_text = (void *)my_lookup_name("aarch64_insn_patch_text");
-		if (p_patch_text)
-			ih_patch_arr = (ih_patch_arr_fn)p_patch_text;
-	}
-	if (!ih_patch_arr) {
-		pr_err(DRV ": shadow: aarch64_insn_patch_text unavailable\n");
+	/* 五个符号一起解析，和 ihook_init 走同一条路。
+	 *
+	 * 【v7.51 修】原来这里只补查了 aarch64_insn_patch_text，看到 ih_patch_arr
+	 * 非空就往下走；可 ih_install 第一句是 p_module_alloc(PAGE_SIZE)，
+	 * on_ihook=0（默认）时那四个指针从没被赋值 —— 空指针调用，PC 跳到 0。
+	 * 影子页正要接 prctl 入口，一接上就是必崩。 */
+	if (ih_sym_resolve()) {
+		pr_err(DRV ": shadow: kernel symbols unavailable, cannot hook do_mem_abort\n");
+		/* 走到这里 ghost_alloc 和 kzalloc 都已经成功：ghost 页带一个
+		 * get_task_mm 的引用，不回滚就是持续性泄漏 —— App 反复 prctl
+		 * 就能把 mm 引用钉死、进程退不干净。 */
+		if (shadow_orig[slot]) {
+			kfree(shadow_orig[slot]);
+			shadow_orig[slot] = NULL;
+		}
+		ghost_free(&shadow_gp[slot]);
 		return -ENOSYS;
 	}
 
@@ -3531,7 +3610,9 @@ static int shadow_arm_page(unsigned long va)
 	}
 
 	shadow_va_tab[slot] = page;
-	shadow_npages = slot + 1;
+	/* release：先让槽位内容对所有 CPU 可见，再放大 npages。
+	 * abort handler 那边配对 smp_load_acquire。 */
+	smp_store_release(&shadow_npages, slot + 1);
 	pr_debug(DRV ": shadow armed slot=%d va=0x%lx ghost=0x%lx total=%d\n",
 		 slot, page, shadow_gp[slot].uva, shadow_npages);
 	return 0;
@@ -3567,9 +3648,11 @@ static void shadow_disarm(void)
 	 * shadow_gp[i].mm 是 ghost_alloc 里 get_task_mm 拿的，带引用计数，
 	 * 活到 ghost_free 才 mmput，用它才安全。这段逻辑在
 	 * shadow_free_slot 里，两边共用。 */
+	mutex_lock(&shadow_lock);
 	while (shadow_npages > 0)
 		shadow_free_slot(--shadow_npages);
 	shadow.armed = false;
+	mutex_unlock(&shadow_lock);
 	pr_debug(DRV ": shadow all disarmed hits=%lld\n",
 		 (long long)atomic64_read(&shadow.hits));
 }
