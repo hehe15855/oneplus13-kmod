@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.58
-versionCode=132
+version=7.59
+versionCode=133
 author=local
-description=v7.58: 影子页永久禁用（页表操作撞 MTE 硬约束，真机 Hypervisor 看门狗）；on_ihook 退回 0
+description=v7.59: 面板影子页文案改为「已永久禁用」；崩因未确认（MTE 推断已排除，CPU 未启用 mte）
