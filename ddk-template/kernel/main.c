@@ -931,6 +931,10 @@ long ih_abort_handler(const struct pt_regs *regs);
 long ih_connect_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
 extern void ih_connect_thunk(void);
+/* prctl 的 thunk / ptr 定义在文件末尾（__asm__ 块旁），ihook_init 在 1400 行就用，
+ * 必须先声明，否则报 use of undeclared identifier。 */
+extern void *ih_prctl_ptr;
+extern void ih_prctl_thunk(void);
 
 /* 影子页入口：定义在文件末尾，这里先声明 */
 static int  shadow_arm_page(unsigned long va);
