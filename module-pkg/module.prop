@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.54
-versionCode=128
+version=7.55
+versionCode=129
 author=local
-description=v7.54: 新增 on_syshide（默认 0，不再摘 /sys/module，消除 dmesg 里的 WARN 与模块名泄露）；protect_comm=fs19
+description=v7.55: on_syshide 默认改回 1（自摘 /sys/module，历史 12-09 实测四模块全 No such file）；accept rmmod 那次 WARN

@@ -1573,15 +1573,19 @@ static struct kretprobe kr_unix = {
 
 
 static bool on_hide_proc __read_mostly = true;
-/* 是否自己摘 /sys/module/<name>。默认关（2026-12-15 改）：
- * 摘了以后内核 mod_sysfs_teardown 找不到那组 sysfs 条目，会打
+/* 是否自己摘 /sys/module/<name>。默认开（2026-12-15 定，回到 7.11 的结论）。
+ *
+ * 为什么必须摘：HIDE-CHECKLIST 12-09 实测，光靠 SUSFS 的 /sys/module 规则装不上
+ * （failed=31）；不自己摘的话 App 能 ls 到 /sys/module/mymod。那条“交给 SUSFS”
+ * 的路 7.11 就推翻了，别再走回去。
+ *
+ * 代价：卸载时内核 mod_sysfs_teardown 找不到那组 sysfs 条目，打一条
  *   sysfs group 'sections' not found for kobject 'mymod'
- *   WARNING: CPU: ... sysfs_remove_group
- * 而 WARN 报告里带一整行 “Modules linked in: ... mymod(O-) ...”，
- * 等于把藏起来的模块名连同全部模块列表写进 dmesg —— 对“藏干净”是硬泄露。
- * 关掉它换来 /sys/module/mymod 可见（susfs_guard_lkm 同样可见），
- * 但 teardown 走正常路径，既无 WARN 也无卸载 Oops。要那层隐藏再开。 */
-static bool on_syshide __read_mostly;
+ *   WARNING: CPU: ... sysfs_remove_group+0x50/0xe8
+ * 正文还带一整行 “Modules linked in: ... mymod(O-) ...”，把模块名写进 dmesg。
+ * 取舍：这条只在 rmmod 时出现（升级那一下），开机路径完全不触发；而 sysfs 可见
+ * 是常驻的。常量可见 vs 一次性日志，选常量那端。审计/排查要临时关：on_syshide=0。 */
+static bool on_syshide __read_mostly = true;
 
 /* /proc 目录项与 lookup 那两层。
  *
@@ -2916,8 +2920,8 @@ static int __init mymod_init(void)
 			 * 一个知道「一加 13 就该 4096」的检测方看到 0 立刻起疑。
 			 *
 			 * 真正该清的是 bit 9 TAINT_WARN：我们自己 kobject_del 引发的那条
-			 * sysfs WARNING 留下的。这个版本 on_syshide 默认关（不再 kobject_del），
-			 * 所以以后不会再产生；历史遗留的这一位清掉即可。
+			 * sysfs WARNING 留下的。on_syshide 默认开，卸载时还会再产生一次，
+			 * 每次加载清一遍即可。
 			 *
 			 * 结果：tainted 回到 4096，与没改过的原厂机器完全一致。 */
 			/* bit 9 也清：实测本机 /proc/modules 里本来就有 (O) 树外模块

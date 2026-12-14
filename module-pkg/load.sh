@@ -90,7 +90,7 @@ if [ -f "$CONF" ]; then
     # 从 config 里抹掉，后面重载就是默认 true。两处一起补。
     ensure_key on_hide_proc 0
     ensure_key on_ihook 0
-    ensure_key on_syshide 0
+    ensure_key on_syshide 1
     chmod 600 "$CONF" 2>/dev/null
 fi
 cfgs() {
