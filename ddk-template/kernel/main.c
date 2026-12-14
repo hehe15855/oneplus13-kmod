@@ -753,7 +753,13 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 	"  adrp x16, ih_" #n "_ptr\n"                                         \
 	"  ldr  x16, [x16, #:lo12:ih_" #n "_ptr]\n"                           \
 	"  br   x16\n"                                                        \
-	#L ": mov x0, x9\n"                                                   \
+	/* 拦截分支。约定：x9==1 表示「已处理且成功返回 0」—— 不能直接拿 0 当
+	 * 拦截值，因为 0 在上一行被当成放行。prctl 成功后用户态要拿到 0，
+	 * 而 kill/connect 那几条只会返回 -errno，不会用到 1，所以特判安全。 */ \
+	#L ": cmp x9, #1\n"                                                   \
+	"  b.ne " #L "_ret\n"                                                 \
+	"  mov  x9, #0\n"                                                     \
+	#L "_ret: mov x0, x9\n"                                               \
 	"  ret\n"
 
 /* filldir 反着来：返回 0 走原函数，非 0 表示「这项目录不要」，回 0 即可 */
@@ -1131,7 +1137,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	}
 	for (i = 0; i < 4; i++) {
 		if (ih_is_pcrel(h->backup[i])) {
-			if (log_hits) pr_debug(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
+			pr_err(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
 			return -EINVAL;
 		}
 	}
@@ -1411,6 +1417,13 @@ static int ihook_init(void)
 	if (ih_install(&ih_connect, &ih_connect_ptr, "__arm64_sys_connect", (void *)ih_connect_thunk)) {
 		if (log_hits) pr_debug(DRV ": connect hook unavailable, port probe stays open\n");
 	}
+
+	/* 影子页的 prctl 入口。thunk / handler / struct ihook 三样早就写好了，
+	 * 唯独没人调用 ih_install —— 于是 prctl(0x4D794D64, 4, va, 0, 0) 一直
+	 * 落回内核原生实现、稳定返回 EINVAL（2026-12-15 实测）。
+	 * 不计入探活层的 4/4，装不上只是影子页没有入口。 */
+	if (ih_install(&ih_prctl_h, &ih_prctl_ptr, "__arm64_sys_prctl", (void *)ih_prctl_thunk))
+		pr_err(DRV ": prctl hook unavailable, shadow page has no entry\n");
 
 	if (log_hits) pr_debug(DRV ": ihook %d/4 installed\n", ok);
 	return ok;
@@ -2111,7 +2124,9 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 			if (rc)
 				return rc;
 		}
-		return ok ? 0 : -EFAULT;
+		/* 成功走 1：thunk 那边会把它翻成 0 返回给用户态。
+		 * 直接返回 0 会被 thunk 当成「放行」，落回原生 prctl 拿到 EINVAL。 */
+		return ok ? 1 : -EFAULT;
 	}
 
 	/* 其余命令只有 root/system 能走；app 调了直接当非法参数打发，

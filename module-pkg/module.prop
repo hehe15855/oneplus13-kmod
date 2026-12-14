@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.56
-versionCode=130
+version=7.57
+versionCode=131
 author=local
-description=v7.56: 覆盖安装保留用户 config；ensure_key 补齐全部 22 键（升级不再重置开关）
+description=v7.57: 接通影子页 prctl 入口（thunk 增 x9==1→0 特判）；pcrel 拒绝改 pr_err 便于诊断
