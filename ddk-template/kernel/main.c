@@ -732,6 +732,11 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
  * 每个 thunk 用自己的数字标签（1f 只认最近的 1:），避免互相串。
  * 约定：handler 返回 0 -> 走原函数；非 0 -> 直接把该值返回给调用方。
  */
+/* 拦截分支的约定（2026-12-15）：x9==1 表示「已处理且成功返回 0」。
+ * 不能直接拿 0 当拦截值 —— 上一行 cbnz 已经把 0 当成「放行」了。
+ * prctl 成功后用户态必须拿到 0，所以 handler 返回 1，这里翻成 0。
+ * kill/tkill/connect 那几条只返回 -errno，不会用到 1，特判安全。
+ * 标签用 .L<name>_ret：数字标签不能拼接成 5_ret 当符号名（汇编符号不能以数字开头）。 */
 #define IH_THUNK(n, L)                                                        \
 	".text\n"                                                             \
 	".global ih_" #n "_thunk\n"                                           \
@@ -753,13 +758,10 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 	"  adrp x16, ih_" #n "_ptr\n"                                         \
 	"  ldr  x16, [x16, #:lo12:ih_" #n "_ptr]\n"                           \
 	"  br   x16\n"                                                        \
-	/* 拦截分支。约定：x9==1 表示「已处理且成功返回 0」—— 不能直接拿 0 当
-	 * 拦截值，因为 0 在上一行被当成放行。prctl 成功后用户态要拿到 0，
-	 * 而 kill/connect 那几条只会返回 -errno，不会用到 1，所以特判安全。 */ \
 	#L ": cmp x9, #1\n"                                                   \
-	"  b.ne " #L "_ret\n"                                                 \
+	"  b.ne .L" #n "_ret\n"                                               \
 	"  mov  x9, #0\n"                                                     \
-	#L "_ret: mov x0, x9\n"                                               \
+	".L" #n "_ret: mov x0, x9\n"                                          \
 	"  ret\n"
 
 /* filldir 反着来：返回 0 走原函数，非 0 表示「这项目录不要」，回 0 即可 */
