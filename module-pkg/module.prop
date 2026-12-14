@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.60
-versionCode=134
+version=7.61
+versionCode=135
 author=local
-description=v7.60: 消除常态 dmesg 痕迹（handover 只在有让位时打、诊断走 log_hits）；学 LinYu 的「默认静默」纪律
+description=v7.61: 影子页崩因修正（UXN 挪到最后一步，handler 与槽位先就位）；开关恢复可配置，默认关

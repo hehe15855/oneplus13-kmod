@@ -84,7 +84,7 @@ button:active{opacity:.75}
   <h2>实验项 · 有风险</h2>
   <div class="row"><div class="n"><b>/proc 目录项隐藏</b><i>换 i_fop + i_op 让整个目录项消失。开机早期执行会卡开机，默认关。没事别开。</i></div>
     <label class="sw"><input type="checkbox" id="on_hidepro"><span></span></label></div>
-  <div class="row"><div class="n"><b>影子页（UXN）—— 已永久禁用</b><i>2026-12-15 真机实测：这套装配会直接触发 Hypervisor 层看门狗，黑屏重启。console-ramoops 留下的是「gh-watchdog hypervisor: QCAT AppS Watchdog / wdog expired」，Linux 连 Oops 都来不及报，所以没有崩溃栈。原因未完全确认——最初怀疑 MTE tag 校验，但查下来设备 CPU 根本没启用 MTE（/proc/cpuinfo 的 Features 里没有 mte），这条排除了。配置里写 on_shadow=1 也无效：解析代码已删，变量恒为 false。要恢复必须改代码重编。</i></div>
+  <div class="row"><div class="n"><b>影子页（UXN）</b><i>2026-12-15 崩因已定位并修正：旧代码在「装 do_mem_abort」和「登记槽位」<b>之前</b>就把原页打成不可执行，那一瞬间任何 fault 都无处理者，直接触发 Hypervisor 看门狗。现在改成最后一步才打 UXN。目标 App 自己调：prctl(0x4D794D64, 4, 页地址, 0, 0)，须 4KB 对齐；区间用 cmd=5、页数 ≤64；返回 0 才算装上。<b>这一版还没真机验证</b>——开之前留好能刷回的包，第一次只 arm 一页。</i></div>
     <label class="sw"><input type="checkbox" id="on_shadow" disabled><span></span></label></div>
   <div class="row"><div class="n"><b>inline hook 通道（ihook）</b><i>影子页要生效，光开上面那个不够 —— prctl 的入口挂在 inline hook 上，这条不开，prctl(0x4D794D64, 4, 页地址, 0, 0) 会落到内核原生实现，返回 EINVAL（参数非法），影子页等于没有入口。filldir 拦截也走这条路。<b>开了要改内核函数入口</b>（__arm64_sys_prctl / filldir64），和 SUSFS、LinYu 抢同一入口时可能装不上；装没装上，看 dmesg 里 ihook 的计数，或重新读取本页的状态。默认关，改完要重载模块。</i></div>
     <label class="sw"><input type="checkbox" id="on_ihook"><span></span></label></div>

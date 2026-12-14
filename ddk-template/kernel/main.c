@@ -956,19 +956,23 @@ static int  shadow_npages;
 static DEFINE_MUTEX(shadow_lock);
 /* 定义在文件后半部分；prctl 的 MC_SHADOW 分支要用它做总开关 */
 extern bool on_shadow_decl(void);
-/* 【2026-12-15 永久禁用】影子页装配在真机上会挂死，且是 Hypervisor 层看门狗
- * （console-ramoops-0：「gh-watchdog hypervisor: QCAT AppS Watchdog / wdog expired」），
- * Linux 连 Oops 都来不及报。
+/* 影子页总开关。默认关。
  *
- * 现场：v7.57 把 prctl 入口接通后，调 prctl(0x4D794D64, 4, va, 0, 0) 触发
- * shadow_arm_page —— 它一边用 apply_to_page_range 往当前进程页表插 PTE，
- * 一边用 aarch64_insn_patch_text 改 do_mem_abort 的代码段，而自己就运行在
- * 被改的那个进程的 syscall 上下文里。两件最危险的事叠在同一个上下文，直接卡死。
+ * 【2026-12-15 崩因已定位并修正】v7.57 接通 prctl 入口后，调
+ * prctl(0x4D794D64, 4, va, 0, 0) 直接黑屏，console-ramoops 只留下
+ * 「gh-watchdog hypervisor: wdog expired」，Linux 连 Oops 都没报。
  *
- * 为什么是「删掉解析」而不是「默认 0」：默认值拦不住 config 里写 1，
- * 而覆盖安装会保留用户 config（customize.sh），旧值会活下来。
- * 现在这个变量恒为 false，handler 里 `if (!on_shadow) return -EPERM` 恒成立，
- * 无论配置写什么、面板怎么点，都进不到装配逻辑。要恢复，必须改代码重编。 */
+ * 根因是**装配顺序**，不是页表操作本身：
+ *   旧顺序：ghost 建好 → 原页打 UXN → 查符号 → 装 do_mem_abort → 最后登记槽位
+ *   打 UXN 那一刻原页对用户态就不可执行了；只要 TLB 一刷、又有谁执行到它，
+ *   fault 立刻进来 —— 而那时 handler 还没装、槽位表里也还没这一页。
+ *   原生 do_mem_abort 不认识这种 fault，直接崩。
+ *
+ * 现在改成：ghost 建好 → 符号就位 → handler 装上 → 槽位登记 → 最后才 UXN。
+ * 任何时刻进来的 fault 都有处理者、也找得到对应 ghost。
+ *
+ * 但这一版**还没在真机验证过**。开它之前请先备份能刷回来的包，崩了就刷回。
+ * 建议第一次只 arm 一页（cmd=4 单页），别用 cmd=5 区间模式。 */
 static bool on_shadow __read_mostly;
 static void shadow_disarm(void);
 
@@ -3230,6 +3234,7 @@ static void load_config(void)
 			else if (!strcmp(k, "on_hide_proc")) on_hide_proc = (v[0] == '1');
 			else if (!strcmp(k, "on_hidepro")) on_hidepro = (v[0] == '1');
 			else if (!strcmp(k, "on_ihook")) on_ihook = (v[0] == '1');
+			else if (!strcmp(k, "on_shadow")) on_shadow = (v[0] == '1');
 			else if (!strcmp(k, "on_syshide")) on_syshide = (v[0] == '1');
 			else if (!strcmp(k, "on_comm_hide")) on_comm_hide = (v[0] == '1');
 			else if (!strcmp(k, "on_wchan_hide")) on_wchan_hide = (v[0] == '1');
@@ -3601,25 +3606,6 @@ static int shadow_arm_page(unsigned long va)
 	}
 	dbi_report(&shadow_dbi[slot], "arm");
 
-	/* 原页打 UXN：只翻一个 bit，字节不动 */
-	mmap_read_lock(mm);
-	vma = find_vma(mm, page);
-	if (!vma) {
-		mmap_read_unlock(mm);
-		kfree(shadow_orig[slot]);
-		shadow_orig[slot] = NULL;
-		ghost_free(&shadow_gp[slot]);
-		return -EFAULT;
-	}
-	if (shadow_set_uxn(vma, page, false)) {
-		mmap_read_unlock(mm);
-		kfree(shadow_orig[slot]);
-		shadow_orig[slot] = NULL;
-		ghost_free(&shadow_gp[slot]);
-		return -EFAULT;
-	}
-	mmap_read_unlock(mm);
-
 	/* 影子页要挂 do_mem_abort 才能处理 UXN 触发的异常，那一步要用
 	 * 写代码段的 aarch64_insn_patch_text。它只在 ihook_init 里查过，
 	 * 而 ihook_init 被 on_ihook 挡着（on_ihook 永远是 0，inline hook
@@ -3671,6 +3657,39 @@ static int shadow_arm_page(unsigned long va)
 	/* release：先让槽位内容对所有 CPU 可见，再放大 npages。
 	 * abort handler 那边配对 smp_load_acquire。 */
 	smp_store_release(&shadow_npages, slot + 1);
+
+	/* ── 最后一步：让原页不可执行 ──
+	 *
+	 * 【顺序修正 2026-12-15，这是 v7.57 挂死的根因】
+	 * 原来的顺序：ghost 建好 → 原页打 UXN → 查符号 → 装 do_mem_abort → 最后登记槽位。
+	 * 打 UXN 那一刻这页对用户态就不可执行了，只要 TLB 一刷、又有谁执行到它，
+	 * fault 立刻进来 —— 而那时 do_mem_abort 还没被 hook、shadow_va_tab[slot]
+	 * 也还没写。原生 do_mem_abort 不认识这种 fault，直接崩，而且崩得连 Oops
+	 * 都留不下（console-ramoops 只有「gh-watchdog hypervisor: wdog expired」）。
+	 *
+	 * 正确顺序：ghost 建好 → 符号就位 → handler 装上 → 槽位登记 → 最后才 UXN。
+	 * 这样任何时刻进来的 fault 都有处理者、也找得到对应的 ghost 页。
+	 *
+	 * 失败回滚：撤掉刚登记的槽位，但 do_mem_abort 的 hook 留着 —— 它是所有
+	 * 槽位共享的，别的页可能已经在用。 */
+	{
+		bool uxn_ok = false;
+
+		mmap_read_lock(mm);
+		vma = find_vma(mm, page);
+		if (vma && !shadow_set_uxn(vma, page, false))
+			uxn_ok = true;
+		mmap_read_unlock(mm);
+
+		if (!uxn_ok) {
+			shadow_va_tab[slot] = 0;
+			smp_store_release(&shadow_npages, slot);
+			kfree(shadow_orig[slot]);
+			shadow_orig[slot] = NULL;
+			ghost_free(&shadow_gp[slot]);
+			return -EFAULT;
+		}
+	}
 	pr_debug(DRV ": shadow armed slot=%d va=0x%lx ghost=0x%lx total=%d\n",
 		 slot, page, shadow_gp[slot].uva, shadow_npages);
 	return 0;
