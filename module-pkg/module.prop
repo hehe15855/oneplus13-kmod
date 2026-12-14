@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.55
-versionCode=129
+version=7.56
+versionCode=130
 author=local
-description=v7.55: on_syshide 默认改回 1（自摘 /sys/module，历史 12-09 实测四模块全 No such file）；accept rmmod 那次 WARN
+description=v7.56: 覆盖安装保留用户 config；ensure_key 补齐全部 22 键（升级不再重置开关）

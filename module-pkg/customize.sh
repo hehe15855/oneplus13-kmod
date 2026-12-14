@@ -24,6 +24,17 @@ if [ -f "$INSTALLED/load.log" ]; then
   cp -f "$INSTALLED/load.log" "$MODPATH/load.prev.log" 2>/dev/null
 fi
 
+# 升级时保留用户改过的 config。
+#
+# 覆盖安装会把模块目录整体替换，config 也跟着变成包里的出厂默认值 ——
+# 2026-12-15 实测：user 开过 on_shadow=1，刷 7.55 后变回 0，面板上显示关闭。
+# 新版本要新增的键由 load.sh 的 ensure_key 补（缺则追加，不覆盖已有值），
+# 所以这里直接整份保留旧文件最省事，也不会把老键丢掉。
+if [ -f "$INSTALLED/config" ]; then
+  cp -f "$INSTALLED/config" "$MODPATH/config" 2>/dev/null \
+    && ui_print "- 已保留上一版的 config（用户设置不重置）"
+fi
+
 ui_print "- $MODID (arm64)"
 ui_print "- 11 kprobes, on_ihook=0"
 ui_print "- 与 SUSFS 2.4 的 38 个 hook 槽位零交集"

@@ -92,6 +92,22 @@ if [ -f "$CONF" ]; then
     ensure_key on_ihook 0
     ensure_key on_syshide 1
     ensure_key on_log 0
+    # 其余键缺了就补出厂值：保留旧 config 时（customize.sh），新增键全靠这里补，
+    # 否则升级后新开关根本不存在，代码按默认值走。缺则追加，不覆盖用户改过的值。
+    ensure_key on_tcp 1
+    ensure_key on_adb 1
+    ensure_key on_status 1
+    ensure_key on_maps 1
+    ensure_key on_kill 1
+    ensure_key on_attr 1
+    ensure_key on_connect 1
+    ensure_key on_hidepro 0
+    ensure_key on_shadow 0
+    ensure_key log_hits 0
+    ensure_key uid_min 2000
+    ensure_key allow_uid 10376,10474
+    ensure_key protect_comm fs19
+    ensure_key hide_ports 27042,27043,38888
     chmod 600 "$CONF" 2>/dev/null
 fi
 cfgs() {
