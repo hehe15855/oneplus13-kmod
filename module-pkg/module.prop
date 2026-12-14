@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.59
-versionCode=133
+version=7.60
+versionCode=134
 author=local
-description=v7.59: 面板影子页文案改为「已永久禁用」；崩因未确认（MTE 推断已排除，CPU 未启用 mte）
+description=v7.60: 消除常态 dmesg 痕迹（handover 只在有让位时打、诊断走 log_hits）；学 LinYu 的「默认静默」纪律

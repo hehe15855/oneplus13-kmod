@@ -194,6 +194,9 @@ KO="$MODDIR/mymod.ko"
 [ -f "$KO" ] || { echo "mymod.ko missing"; set_description "❌ mymod.ko missing"; exit 1; }
 
 echo "want=$WANT rel=$REL"
+# 记一行基线：模块只在「真发生让位」时才打 mymod handover，所以下面只认
+# 本次 insmod 之后新增的行，避免把上次加载的历史记录当成这次的。
+DMESG_BASE=$(dmesg 2>/dev/null | wc -l)
 echo -n "rmmod: "
 do_rmmod mymod 2>&1 && { echo "unloaded old instance"; sleep 1; }
 
@@ -223,8 +226,14 @@ echo "insmod rc=$RC"
 # 模块会在 init 末尾打一行 "mymod handover: kill,tkill"，这里摘出冒号后的部分，
 # 面板读这个文件显示。none = 全部装上，unknown = 读不到 dmesg。
 HANDOVER_LOG="$MODDIR/handover.log"
-if dmesg 2>/dev/null | grep -aq "mymod handover:"; then
-  dmesg 2>/dev/null | grep -a "mymod handover:" | tail -1 | sed 's/.*mymod handover: *//' > "$HANDOVER_LOG" 2>/dev/null
+# 模块现在只在有让位时才打这一行（none 是常态，不打），所以：
+#   抓到 → 写具体名字；抓不到 → 全部装上，写 none。
+# 只扫本次加载之后新增的 dmesg 行（DMESG_BASE 之前的是历史记录，不算）。
+NEW_LOG=$(dmesg 2>/dev/null | tail -n +$(( ${DMESG_BASE:-0} + 1 )) | grep -a "mymod handover:")
+if [ -n "$NEW_LOG" ]; then
+  echo "$NEW_LOG" | tail -1 | sed 's/.*mymod handover: *//' > "$HANDOVER_LOG" 2>/dev/null
+elif [ -n "$(dmesg 2>/dev/null | head -1)" ]; then
+  echo "none" > "$HANDOVER_LOG" 2>/dev/null
 else
   echo "unknown" > "$HANDOVER_LOG" 2>/dev/null
 fi

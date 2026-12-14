@@ -1152,8 +1152,9 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	/* 诊断：把入口前 4 条指令打出来。判断能不能装、卡在哪一条，
 	 * 靠猜没用 —— 要看指令本身（adrp/ldr/b/bl/cbz 都是 pcrel）。
 	 * 每条 hook 都打，共 6 条，一次性拿到全部证据。 */
-	pr_err(DRV ": ihook %s @%px inst=[%08x %08x %08x %08x]\n",
-	       sym, h->target, h->backup[0], h->backup[1], h->backup[2], h->backup[3]);
+	if (log_hits)
+		pr_info(DRV ": ihook %s @%px inst=[%08x %08x %08x %08x]\n",
+		       sym, h->target, h->backup[0], h->backup[1], h->backup[2], h->backup[3]);
 	if (ih_already_hooked(h->backup)) {
 		DRV_LOG("%s is taken by others, step aside\n", sym);
 		ho_note(sym);
@@ -1161,7 +1162,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	}
 	for (i = 0; i < 4; i++) {
 		if (ih_is_pcrel(h->backup[i])) {
-			pr_err(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
+			if (log_hits) pr_info(DRV ": ihook %s: pcrel insn #%d, refuse\n", sym, i);
 			return -EINVAL;
 		}
 	}
@@ -1184,7 +1185,7 @@ static int ih_install(struct ihook *h, void **slot, const char *sym, void *repla
 	 * module_alloc 给的是 PAGE_KERNEL（不可执行）；这里失败就等于补丁打上去
 	 * 也会在 CPU 取指时 SIGILL，所以必须当场放弃，不能只 warn 了事。 */
 	if (p_set_memory_x((unsigned long)h->tramp, 1)) {
-		pr_err(DRV ": ihook %s: set_memory_x failed, abort\n", sym);
+		if (log_hits) pr_info(DRV ": ihook %s: set_memory_x failed, abort\n", sym);
 		p_module_memfree(h->tramp);
 		h->tramp = NULL;
 		return -EIO;
@@ -1447,7 +1448,7 @@ static int ihook_init(void)
 	 * 落回内核原生实现、稳定返回 EINVAL（2026-12-15 实测）。
 	 * 不计入探活层的 4/4，装不上只是影子页没有入口。 */
 	if (ih_install(&ih_prctl_h, &ih_prctl_ptr, "__arm64_sys_prctl", (void *)ih_prctl_thunk))
-		pr_err(DRV ": prctl hook unavailable, shadow page has no entry\n");
+		if (log_hits) pr_info(DRV ": prctl hook unavailable, shadow page has no entry\n");
 
 	if (log_hits) pr_debug(DRV ": ihook %d/4 installed\n", ok);
 	return ok;
@@ -3010,7 +3011,11 @@ static int __init mymod_init(void)
 	}
 
 	/* 让位清单：有谁被别的模块占了入口。用户态（load.sh → 面板）读这一行。 */
-	pr_info("mymod handover: %s\n", ho_skipped[0] ? ho_skipped : "none");
+	/* 只在真发生让位时才打。全装上是常态（handover: none），那种情况下每开一次机
+	 * 就在 dmesg 里留一行带 "mymod" 的记录，纯属白给痕迹。
+	 * load.sh 那边改成：抓不到这行就写 none，抓到才写具体名字。 */
+	if (ho_skipped[0])
+		pr_info("mymod handover: %s\n", ho_skipped);
 
 	/* 装完之后继续盯：别人后装会覆盖我们的入口，那时 kprobe 已经失效，
 	 * 只有这里能发现。inline 模式不适用（入口本来就不是 brk）。 */
