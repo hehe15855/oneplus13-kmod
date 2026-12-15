@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.61
-versionCode=135
+version=7.62
+versionCode=136
 author=local
-description=v7.61: 影子页崩因修正（UXN 挪到最后一步，handler 与槽位先就位）；开关恢复可配置，默认关
+description=v7.62: 修回面板影子页开关（v7.59 误加的 disabled 属性残留，导致无法勾选）
