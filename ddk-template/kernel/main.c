@@ -1621,12 +1621,9 @@ static bool on_hide_proc __read_mostly = true;
  * （failed=31）；不自己摘的话 App 能 ls 到 /sys/module/mymod。那条“交给 SUSFS”
  * 的路 7.11 就推翻了，别再走回去。
  *
- * 代价：卸载时内核 mod_sysfs_teardown 找不到那组 sysfs 条目，打一条
- *   sysfs group 'sections' not found for kobject 'mymod'
- *   WARNING: CPU: ... sysfs_remove_group+0x50/0xe8
- * 正文还带一整行 “Modules linked in: ... mymod(O-) ...”，把模块名写进 dmesg。
- * 取舍：这条只在 rmmod 时出现（升级那一下），开机路径完全不触发；而 sysfs 可见
- * 是常驻的。常量可见 vs 一次性日志，选常量那端。审计/排查要临时关：on_syshide=0。 */
+ * 卸载时的 sections group WARNING 已在 mymod_exit 里通过
+ * kobject_add + sysfs_create_group 补挂解决，不再置 taint bit 9。
+ * 审计/排查要临时关：on_syshide=0。 */
 static bool on_syshide __read_mostly = true;
 
 /* /proc 目录项与 lookup 那两层。
@@ -2941,13 +2938,9 @@ static int __init mymod_init(void)
 	 * （/sys/module/susfs_guard_lkm 存在），它只让 SUSFS 负责从
 	 * /proc/modules 和 /proc/kallsyms 删行，自己完全不动 kobject。
 	 *
-	 * 【自己 kobject_del 的后果】内核在模块卸载时 mod_sysfs_teardown 找不到
-	 * 那组 sysfs 条目，打一条 WARNING，把 tainted 的 bit 9 置上。tainted 是
-	 * 累积量，置上就再也清不掉 —— 实测就是这样留下了 512。
-	 *
-	 * 现在交给 SUSFS：它的 hide_modules 名单里本来就有 mymod，
-	 * /proc/modules 与 /proc/kallsyms 的行它已经在删。我们这边什么都不做，
-	 * /sys/module/mymod 跟 susfs_guard_lkm 一样可见。 */
+	 * 【自己 kobject_del 的后果】旧版内核卸载时 mod_sysfs_teardown 找不到
+	 * sections 组会打 WARNING 并置 taint bit 9；现在 exit 会补挂回该组，
+	 * 让内核正常清理。 /sys/module/mymod 在运行期仍由 on_syshide 摘掉。 */
 
 	{
 		unsigned int *tm = (unsigned int *)my_lookup_name("tainted_mask");
@@ -3043,13 +3036,22 @@ static void __exit mymod_exit(void)
 {
 	/* 把 kobject 加回 sysfs，否则 mod_sysfs_teardown 会空指针 Oops。
 	 * 只有 on_syshide=1 摘过才走到这里（kobj_parent_bak 非空即代表摘过）。
-	 * 代价：内核会刷一条 sysfs WARNING、taint bit 9 置脏；panic_on_warn=0
-	 * 不会 panic，但 WARN 正文会列出 “Modules linked in: ... mymod(O-)”，
-	 * 等于自己把模块名写进 dmesg。所以默认 on_syshide=0，这条路不触发。 */
+	 * 加回后再补建 sections 属性组，mod_sysfs_teardown 正常删组，不再触发
+	 * sysfs_remove_group WARNING，也不置 taint bit 9。 */
 	if (kobj_parent_bak && !THIS_MODULE->mkobj.kobj.state_in_sysfs) {
 		int r = kobject_add(&THIS_MODULE->mkobj.kobj, kobj_parent_bak, NULL);
-		if (r)
+		if (r) {
 			DRV_LOG("exit: kobject_add failed (%d), teardown may oops\n", r);
+		} else if (THIS_MODULE->sect_attrs) {
+			/* kobject_del() 把模块 sysfs 目录连同 sections 组一起摘了；
+			 * 只把 kobject 加回来，mod_sysfs_teardown 去删 sections 组时
+			 * 会报 sysfs_remove_group WARNING。这里把它补挂回去，让
+			 * 内核按正常流程清理，不留 taint bit 9。 */
+			int g = sysfs_create_group(&THIS_MODULE->mkobj.kobj,
+						   (struct attribute_group *)THIS_MODULE->sect_attrs);
+			if (g)
+				DRV_LOG("exit: sections group restore failed (%d)\n", g);
+		}
 		kobj_parent_bak = NULL;
 	}
 

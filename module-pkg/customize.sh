@@ -35,16 +35,49 @@ if [ -f "$INSTALLED/config" ]; then
     && ui_print "- 已保留上一版的 config（用户设置不重置）"
 fi
 
-# 危险开关一次性归零（2026-12-15）。
-# on_shadow 已在代码里永久禁用（解析都删了），但 config 里留个 1 会让面板显示
-# 打开状态、误导人以为能用；on_ihook 改 6 个 syscall 入口 16 字节，收益不确定
-# 而差异比 kprobe 的 4 字节 brk 更显眼，默认退回 0。要用再手动开。
+# 崩溃或异常写入可能把 config 写坏（例如 allow_uid=fs19）：
+# 值不合法才回退默认，合法值（包括用户开关）原样保留。
+fix_cfg() {
+  key="$1"; def="$2"; pat="$3"
+  v=$(grep "^$key=" "$MODPATH/config" 2>/dev/null | tail -1 | cut -d= -f2)
+  if ! echo "$v" | grep -Eq "$pat"; then
+    sed -i "/^$key=/d" "$MODPATH/config" 2>/dev/null
+    echo "$key=$def" >> "$MODPATH/config"
+  fi
+}
 if [ -f "$MODPATH/config" ]; then
-  sed -i 's/^on_shadow=1$/on_shadow=0/; s/^on_ihook=1$/on_ihook=0/' "$MODPATH/config" 2>/dev/null
+  fix_cfg on_tcp 1 '^[01]$'
+  fix_cfg on_adb 1 '^[01]$'
+  fix_cfg on_status 1 '^[01]$'
+  fix_cfg on_maps 1 '^[01]$'
+  fix_cfg on_kill 1 '^[01]$'
+  fix_cfg on_attr 1 '^[01]$'
+  fix_cfg on_connect 1 '^[01]$'
+  fix_cfg on_comm_hide 1 '^[01]$'
+  fix_cfg on_wchan_hide 1 '^[01]$'
+  fix_cfg on_stat_state 1 '^[01]$'
+  fix_cfg on_open_trace 0 '^[01]$'
+  fix_cfg on_hide_proc 0 '^[01]$'
+  fix_cfg on_hidepro 0 '^[01]$'
+  fix_cfg on_shadow 0 '^[01]$'
+  fix_cfg on_ihook 0 '^[01]$'
+  fix_cfg on_syshide 1 '^[01]$'
+  fix_cfg log_hits 0 '^[01]$'
+  fix_cfg on_log 0 '^[01]$'
+  fix_cfg uid_min 2000 '^[0-9]+$'
+  fix_cfg protect_pid 0 '^[0-9]+$'
+  fix_cfg allow_uid 10376,10474 '^[0-9]+(,[0-9]+)*$'
+  fix_cfg protect_comm fs19 '^[A-Za-z0-9_.-]+$'
+  fix_cfg hide_ports 27042,27043,38888 '^[0-9]+(,[0-9]+)*$'
+  chmod 600 "$MODPATH/config" 2>/dev/null
 fi
 
+# 不再强制重置 on_shadow / on_ihook：
+# v7.58 曾因影子页未验证把这两个开关归零，但 v7.61+ 已恢复影子页开关，
+# 保留旧 config 后又被归零会导致用户刷包后开关莫名关闭。
+
 ui_print "- $MODID (arm64)"
-ui_print "- 11 kprobes, on_ihook=0"
+ui_print "- 11 kprobes, on_shadow/on_ihook 按 config 保留"
 ui_print "- 与 SUSFS 2.4 的 38 个 hook 槽位零交集"
 ui_print "- 重启后由 post-fs-data.sh 加载；也可手动 sh $INSTALLED/load.sh"
 ui_print "- 注意：加载成功后 /sys/module/mymod 会被主动隐藏，属正常"

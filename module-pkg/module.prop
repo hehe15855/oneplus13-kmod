@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.63
-versionCode=137
+version=7.65
+versionCode=139
 author=local
-description=v7.63: 影子页修复：abort handler 参数、VMA 扫描卡死、I-cache 同步
+description=v7.65: 修卸载 sections sysfs WARNING；安装脚本保留开关与坏值修复
