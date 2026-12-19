@@ -29,7 +29,9 @@ typedef int  (*apply_to_page_range_fn)(struct mm_struct *mm, unsigned long addr,
 				       unsigned long size,
 				       int (*fn)(pte_t *, unsigned long, void *),
 				       void *data);
-typedef unsigned long (*virt_to_phys_fn)(const volatile void *x);
+/* 必须与内核头文件里的真实签名完全一致（返回 phys_addr_t），
+ * 否则 CONFIG_CFI_CLANG 的 KCFI 间接调用检查会 brk 0x8228。 */
+typedef phys_addr_t (*virt_to_phys_fn)(const volatile void *x);
 
 static apply_to_page_range_fn p_apply_range;
 static virt_to_phys_fn       p_virt_to_phys;
