@@ -28,6 +28,7 @@
 #define GPTE_PXN        (1ULL << 53)
 #define GPTE_GP         (1ULL << 50)   /* BTI guarded page */
 #define GPTE_AP2        (1ULL << 7)    /* RO */
+#define GPTE_CONT       (1ULL << 52)   /* contiguous hint: 单页 ghost 不能继承 */
 #define GPTE_AP1        (1ULL << 6)    /* user accessible */
 #define GPTE_PFN_MASK   0x0000FFFFFFFFF000ULL
 
@@ -52,6 +53,8 @@ int  ghost_alloc(struct task_struct *task, unsigned long near,
 		 struct ghost_page *out);
 /* 拆掉 PTE 并释放物理页（带 IPI + I-cache 广播） */
 void ghost_free(struct ghost_page *gp);
+/* 写完 ghost 指令后：清 D-cache 到 PoU 并让其它 CPU 失效 I-cache */
+void ghost_icache_sync(void);
 /* 读邻近 VMA 的一页 PTE 作为模板。找不到返回 0。 */
 u64  ghost_pte_template(struct mm_struct *mm, unsigned long near);
 

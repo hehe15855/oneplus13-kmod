@@ -929,7 +929,7 @@ long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
 long ih_tgkill_handler(const struct pt_regs *regs);
 long ih_attr_handler(const struct pt_regs *regs);
-long ih_abort_handler(const struct pt_regs *regs);
+long ih_abort_handler(unsigned long addr, unsigned int esr, struct pt_regs *uregs);
 long ih_connect_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
 extern void ih_connect_thunk(void);
@@ -3373,20 +3373,13 @@ static int shadow_set_uxn(struct vm_area_struct *vma, unsigned long va, bool exe
 }
 
 /* ── abort handler：返回非 0 = 不执行原 do_mem_abort ── */
-long ih_abort_handler(const struct pt_regs *regs)
+long ih_abort_handler(unsigned long addr, unsigned int esr, struct pt_regs *uregs)
 {
-	struct pt_regs *r = (struct pt_regs *)regs;
-	unsigned long addr;
-	unsigned int esr, ec;
-	struct pt_regs *uregs;
+	unsigned int ec;
 
-	if (!on_shadow || !shadow.armed || !r)
-		return 0;
-
-	addr  = (unsigned long)r->regs[0];      /* do_mem_abort(addr, esr, regs) */
-	esr   = (unsigned int)r->regs[1];
-	uregs = (struct pt_regs *)r->regs[2];
-	if (!uregs)
+	/* inline hook 原样保留 x0-x2 再进 handler：do_mem_abort 的第一个参数是
+	 * 出错地址（不是 pt_regs 指针），三个参数照原样收下。 */
+	if (!on_shadow || !shadow.armed || !uregs)
 		return 0;
 
 	ec = (esr >> 26) & 0x3fu;
@@ -3605,6 +3598,12 @@ static int shadow_arm_page(unsigned long va)
 		break;
 	}
 	dbi_report(&shadow_dbi[slot], "arm");
+	/* dbi_recompile 把指令写进 ghost 的 kva 线性映射：先把 D-cache 清到 PoU，
+	 * 再让其它 CPU 失效 I-cache，否则可能取到旧页内容直接崩。 */
+	flush_icache_range((unsigned long)shadow_gp[slot].kva,
+			   (unsigned long)shadow_gp[slot].kva +
+			   (unsigned long)shadow_dbi[slot].ghost_count * 4);
+	ghost_icache_sync();
 
 	/* 影子页要挂 do_mem_abort 才能处理 UXN 触发的异常，那一步要用
 	 * 写代码段的 aarch64_insn_patch_text。它只在 ihook_init 里查过，
@@ -3704,7 +3703,6 @@ static void shadow_disarm(void)
 
 	if (!shadow_npages)
 		return;
-	ih_remove(&ih_abort);
 
 	/* 逐槽位拆：每页都要先还原 UXN，再走 ghost_free。
 	 *
@@ -3726,9 +3724,25 @@ static void shadow_disarm(void)
 	 * 活到 ghost_free 才 mmput，用它才安全。这段逻辑在
 	 * shadow_free_slot 里，两边共用。 */
 	mutex_lock(&shadow_lock);
-	while (shadow_npages > 0)
-		shadow_free_slot(--shadow_npages);
+	while (shadow_npages > 0) {
+		int slot = shadow_npages - 1;
+
+		/* 先把这一页的 UXN 清掉，再移出分派表，最后才释放 ghost；
+		 * 全部清完再拆 do_mem_abort hook，避免无处理者的窗口。 */
+		if (shadow_gp[slot].mm && shadow_va_tab[slot]) {
+			mm = shadow_gp[slot].mm;
+			mmap_read_lock(mm);
+			vma = find_vma(mm, shadow_va_tab[slot]);
+			if (vma)
+				shadow_set_uxn(vma, shadow_va_tab[slot], true);
+			mmap_read_unlock(mm);
+		}
+		smp_store_release(&shadow_npages, slot);
+		shadow_free_slot(slot);
+	}
 	shadow.armed = false;
+	shadow_npages = 0;
+	ih_remove(&ih_abort);
 	mutex_unlock(&shadow_lock);
 	pr_debug(DRV ": shadow all disarmed hits=%lld\n",
 		 (long long)atomic64_read(&shadow.hits));

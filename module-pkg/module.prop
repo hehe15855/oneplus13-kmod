@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.62
-versionCode=136
+version=7.63
+versionCode=137
 author=local
-description=v7.62: 修回面板影子页开关（v7.59 误加的 disabled 属性残留，导致无法勾选）
+description=v7.63: 影子页修复：abort handler 参数、VMA 扫描卡死、I-cache 同步

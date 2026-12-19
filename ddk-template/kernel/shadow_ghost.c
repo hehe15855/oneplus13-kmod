@@ -91,15 +91,27 @@ u64 ghost_pte_template(struct mm_struct *mm, unsigned long near)
 	 * 我们要的 exec VMA —— 所以用 found 标记，别只看 !vma。 */
 	{
 		bool found = false;
+		struct vm_area_struct *v;
 
 		mmap_read_lock(mm);
-		for (addr = near & PAGE_MASK; addr > 0x10000; addr -= PAGE_SIZE) {
-			vma = find_vma(mm, addr);
-			if (vma && (vma->vm_flags & VM_EXEC) && vma->vm_file) {
+		/* 从低到高遍历一遍 VMA，取 near 及以下最近的 exec/file VMA。
+		 * 原实现按页递减，遇到 near 与代码库之间的大空洞会空转几百万次
+		 * （静态链接程序尤其明显），持着 mmap 锁等到看门狗。 */
+		for (v = find_vma(mm, 0); v; ) {
+			struct vm_area_struct *next;
+
+			if (v->vm_start <= (near & PAGE_MASK) &&
+			    (v->vm_flags & VM_EXEC) && v->vm_file) {
+				vma = v;
 				found = true;
-				break;
 			}
+			next = find_vma(mm, v->vm_end);
+			if (!next || next == v)
+				break;
+			v = next;
 		}
+		if (found)
+			addr = vma->vm_start;
 		mmap_read_unlock(mm);
 		if (!found)
 			return 0;
@@ -124,94 +136,82 @@ static unsigned long find_hole(struct mm_struct *mm, unsigned long near,
 			       unsigned long range, unsigned long need)
 {
 	struct vm_area_struct *vma;
-	unsigned long addr = near & PAGE_MASK;
-	unsigned long lo, hi;
+	unsigned long floor = (near > range) ? (near - range) : 0x10000UL;
+	unsigned long limit = near + range;
+	unsigned long prev_end = 0x10000UL;
+	unsigned long best = 0;
+	unsigned long best_dist = ~0UL;
+
+	if (floor < 0x10000UL)
+		floor = 0x10000UL;
+	if (limit < near)
+		return 0;
+	if (mm->mmap_base < limit)
+		limit = mm->mmap_base;
+	floor = (floor + PAGE_SIZE - 1) & PAGE_MASK;
+	limit &= PAGE_MASK;
 
 	mmap_read_lock(mm);
 
-	/* 从 near 往上找。
-	 *
-	 * find_vma 返回的是"起始地址 >= addr 的第一个 VMA"，找不到**不等于**
-	 * 这里是空洞 —— 也可能是整个地址空间的高位（stack 之上、vvar/vdso
-	 * 附近）。原来 if (!vma) break 之后直接 return addr，会在从未映射的
-	 * 区域硬插一个可执行可写页，把目标进程内存布局打乱。
-	 *
-	 * 正确做法：找到空洞必须满足两件事：
-	 *   1. 当前 addr 落在某个 VMA 的 vm_end 之后（prev 已越过）
-	 *   2. 到下一个 VMA 的 vm_start 之间的空隙 >= need
-	 * 上方没有 VMA 时，用 mm->mmap_base 作为上界，不允许越过它。 */
-	for (; addr + need < near + range; ) {
-		vma = find_vma(mm, addr);
-		if (!vma) {
-			/* 上方再没有任何 VMA：只有在 mmap_base 之下的空洞才可用 */
-			if (addr >= mm->mmap_base)
-				break;                  /* 越过 mmap_base，不可用 */
-			if (mm->mmap_base - addr >= need) {
-				mmap_read_unlock(mm);
-				return addr;
-			}
-			break;
-		}
-		if (addr < vma->vm_start) {
-			/* 空洞：addr .. vma->vm_start */
-			if (vma->vm_start - addr >= need) {
-				mmap_read_unlock(mm);
-				return addr;
-			}
-		}
-		/* addr 落在 VMA 内或空洞不够：跳到该 VMA 末尾继续 */
-		if (vma->vm_end <= addr) {
-			/* 防御：vm_end 不前进会死循环 */
-			addr += PAGE_SIZE;
-			continue;
-		}
-		addr = vma->vm_end;
-	}
+	/* 从低到高遍历 VMA，按 VMA 间隔找空洞，绝不按页递减。
+	 * 原实现的向下循环在 near 和下一个 VMA 之间有大空洞时会逐页空转
+	 * （静态链接程序可差几千万页），持着 mmap 锁拖到看门狗。
+	 * 这里只走 VMA 列表，每次直接跳到边界；候选位置取离 near 最近的。 */
+	for (vma = find_vma(mm, 0); vma; ) {
+		struct vm_area_struct *next;
+		unsigned long a = max(prev_end, floor);
+		unsigned long b = min(vma->vm_start, limit);
 
-	/* 往下找：同样不能只看 !vma。
-	 *
-	 * 下界写清楚：不能低到 near - range（防下溢），也不能低于 0x10000
-	 * （保留低地址区）。原来条件是 addr + range > near，range 传
-	 * 0x20000000 时几乎恒真，实际只靠 addr > 0x10000 停 —— 读起来像
-	 * 有范围控制其实没有，这里改成显式比较。 */
+		if (b > a && b - a >= need) {
+			unsigned long cand;
+			unsigned long dist;
+
+			if (near < a)
+				cand = a;
+			else if (near + need > b)
+				cand = b - need;
+			else
+				cand = near & PAGE_MASK;
+			dist = cand > near ? cand - near : near - cand;
+			if (cand >= a && cand + need <= b && dist < best_dist) {
+				best_dist = dist;
+				best = cand;
+			}
+		}
+		if (vma->vm_end > prev_end)
+			prev_end = vma->vm_end;
+		if (prev_end >= limit)
+			break;
+		next = find_vma(mm, vma->vm_end);
+		if (!next || next == vma)
+			break;
+		vma = next;
+	}
+	/* 最后一个 VMA 到 limit 之间的尾空洞。 */
 	{
-		unsigned long floor = (near > range) ? (near - range) : 0x10000UL;
+		unsigned long a = max(prev_end, floor);
+		unsigned long b = limit;
 
-		if (floor < 0x10000UL)
-			floor = 0x10000UL;
+		if (b > a && b - a >= need) {
+			unsigned long cand;
+			unsigned long dist;
 
-	for (addr = (near & PAGE_MASK); addr > floor; ) {
-		vma = find_vma(mm, addr);
-		if (!vma) {
-			/* addr 下方没有任何 VMA：空洞是 [0x10000, addr) */
-			if (addr - 0x10000 >= need) {
-				mmap_read_unlock(mm);
-				return addr - need;
+			if (near < a)
+				cand = a;
+			else if (near + need > b)
+				cand = b - need;
+			else
+				cand = near & PAGE_MASK;
+			dist = cand > near ? cand - near : near - cand;
+			if (cand >= a && cand + need <= b && dist < best_dist) {
+				best_dist = dist;
+				best = cand;
 			}
-			break;
 		}
-		if (vma->vm_start < addr && addr < vma->vm_end) {
-			addr = vma->vm_start;
-			continue;
-		}
-		lo = vma->vm_end;
-		hi = addr;
-		if (hi > lo && hi - lo >= need) {
-			mmap_read_unlock(mm);
-			return lo;
-		}
-		if (vma->vm_start >= addr) {
-			if (addr <= PAGE_SIZE)
-				break;
-			addr -= PAGE_SIZE;
-			continue;
-		}
-		addr = vma->vm_start;
-	}
 	}
 
 	mmap_read_unlock(mm);
-	return 0;
+	return best;
 }
 
 /* ── 分配 ─────────────────────────────────────────────── */
@@ -266,6 +266,7 @@ int ghost_alloc(struct task_struct *task, unsigned long near,
 		op.want &= ~GPTE_UXN;             /* 可执行 */
 		op.want &= ~GPTE_PXN;             /* 内核也能读 */
 		op.want &= ~GPTE_GP;              /* 清 BTI guarded，否则 br 进来会异常 */
+		op.want &= ~GPTE_CONT;            /* 单页 ghost 不参与 contpte 折叠 */
 
 		ret = p_apply_range(out->mm, uva + (unsigned long)i * PAGE_SIZE,
 				    PAGE_SIZE, pte_cb, &op);
@@ -311,6 +312,11 @@ static void ghost_icache_ipi(void *arg)
 		"dsb ish\n\t"
 		"isb\n"
 		::: "memory");
+}
+
+void ghost_icache_sync(void)
+{
+	smp_call_function(ghost_icache_ipi, NULL, 1);
 }
 
 void ghost_free(struct ghost_page *gp)
