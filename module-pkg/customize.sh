@@ -57,7 +57,7 @@ if [ -f "$MODPATH/config" ]; then
   fix_cfg on_wchan_hide 1 '^[01]$'
   fix_cfg on_stat_state 1 '^[01]$'
   fix_cfg on_open_trace 0 '^[01]$'
-  fix_cfg on_hide_proc 1 '^[01]$'
+  fix_cfg on_hide_proc 0 '^[01]$'
   fix_cfg on_hidepro 0 '^[01]$'
   fix_cfg on_shadow 0 '^[01]$'
   fix_cfg on_ihook 0 '^[01]$'

@@ -87,10 +87,12 @@ if [ -f "$CONF" ]; then
     # on_hide_proc 是重写过的 iterate_shared 版：只过滤遍历结果，不碰代码段、
     # 不改内核入口，实测安全。当年 7.12 卡开机的是**老方案** on_hidepro
     # （换 i_fop/i_op），那条现在默认 0、面板也不给开关，代码留着不启用。
-    # 这里显式写 1，与 main.c 的默认值和面板 DEFAULTS 保持一致。
-    # 面板 KEYS 曾漏过这个键 —— 一保存就从 config 抹掉、重载后又变回代码默认值，
+    # 这里显式写 0：新装默认**关**，要的人自己在面板上开。
+    # 注意 main.c 里 `= true` 只是「config 缺这个键时的兜底」，不是新装默认值 ——
+    # 兜底与安装默认值不同是故意的，别为了「三处一致」把它推成 1。
+    # 面板 KEYS 曾漏过这个键 —— 一保存就从 config 抹掉、重载后又变回兜底值，
     # 所以代码 / 这里 / 面板键表三处都必须有它。
-    ensure_key on_hide_proc 1
+    ensure_key on_hide_proc 0
     ensure_key on_ihook 0
     ensure_key on_syshide 1
     ensure_key on_log 0
