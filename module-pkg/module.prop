@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.68
-versionCode=142
+version=7.70
+versionCode=144
 author=local
-description=v7.68 diag: 影子页多页失败诊断（只加 pr_err 日志，不改逻辑）
+description=v7.70: 重构（entry 收敛/探活判定统一/prctl 返回值修复）+ 多页诊断日志
