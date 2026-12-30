@@ -3337,10 +3337,14 @@ static int shadow_set_uxn(struct vm_area_struct *vma, unsigned long va, bool exe
 	int ret;
 
 	ret = follow_pte(vma->vm_mm, va, &ptep, &ptl);
-	if (ret)
+	if (ret) {
+		pr_err(DRV ": shadow: follow_pte failed va=0x%lx ret=%d\n", va, ret);
 		return ret;
+	}
 	pte = ptep_get(ptep);
 	if (!pte_present(pte)) {
+		pr_err(DRV ": shadow: pte not present va=0x%lx pte=0x%llx\n",
+		       va, (unsigned long long)pte_val(pte));
 		pte_unmap_unlock(ptep, ptl);
 		return -EFAULT;
 	}
@@ -3499,6 +3503,8 @@ static int shadow_arm_page(unsigned long va)
 	}
 
 	slot = shadow_npages;
+	pr_err(DRV ": shadow: arm_page va=0x%lx slot=%d npages=%d\n",
+	       page, slot, shadow_npages);
 
 	/* ── UXN-DBI 装配 ──
 	 *
@@ -3563,6 +3569,8 @@ static int shadow_arm_page(unsigned long va)
 		}
 		if (copy_from_user(shadow_orig[slot], (void __user *)page,
 				   PAGE_SIZE)) {
+			pr_err(DRV ": shadow: copy_from_user FAILED va=0x%lx slot=%d order=%d\n",
+			       page, slot, order);
 			kfree(shadow_orig[slot]);
 			shadow_orig[slot] = NULL;
 			ghost_free(&shadow_gp[slot]);
@@ -3671,14 +3679,19 @@ static int shadow_arm_page(unsigned long va)
 	 * 槽位共享的，别的页可能已经在用。 */
 	{
 		bool uxn_ok = false;
+		int uret = -ENOENT;
 
 		mmap_read_lock(mm);
 		vma = find_vma(mm, page);
-		if (vma && !shadow_set_uxn(vma, page, false))
+		if (vma)
+			uret = shadow_set_uxn(vma, page, false);
+		if (!uret)
 			uxn_ok = true;
 		mmap_read_unlock(mm);
 
 		if (!uxn_ok) {
+			pr_err(DRV ": shadow: uxn FAILED va=0x%lx slot=%d vma=%d ret=%d\n",
+			       page, slot, vma ? 1 : 0, uret);
 			shadow_va_tab[slot] = 0;
 			smp_store_release(&shadow_npages, slot);
 			kfree(shadow_orig[slot]);

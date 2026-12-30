@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.67
-versionCode=141
+version=7.68
+versionCode=142
 author=local
-description=v7.67: 影子页改用 virt_to_phys 内联，不再取同名厂商符号
+description=v7.68 diag: 影子页多页失败诊断（只加 pr_err 日志，不改逻辑）
