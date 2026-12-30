@@ -924,6 +924,7 @@ void *ih_tgkill_ptr __attribute__((used));
 void *ih_attr_ptr   __attribute__((used));
 void *ih_abort_ptr  __attribute__((used));
 void *ih_connect_ptr __attribute__((used));
+void *ih_pidfd_ptr   __attribute__((used));
 
 long ih_kill_handler(const struct pt_regs *regs);
 long ih_tkill_handler(const struct pt_regs *regs);
@@ -931,7 +932,9 @@ long ih_tgkill_handler(const struct pt_regs *regs);
 long ih_attr_handler(const struct pt_regs *regs);
 long ih_abort_handler(unsigned long addr, unsigned int esr, struct pt_regs *uregs);
 long ih_connect_handler(const struct pt_regs *regs);
+long ih_pidfd_handler(const struct pt_regs *regs);
 extern void ih_abort_thunk(void);
+extern void ih_pidfd_thunk(void);
 extern void ih_connect_thunk(void);
 /* prctl 的 thunk / ptr 定义在文件末尾（__asm__ 块旁），ihook_init 在 1400 行就用，
  * 必须先声明，否则报 use of undeclared identifier。 */
@@ -1371,6 +1374,27 @@ long ih_attr_handler(const struct pt_regs *regs)
 
 static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr, ih_connect;
 
+/* pidfd_open(pid, flags) 的 arg0 就是 pid，和 kill 完全同构。
+ *
+ * Android 11+ 的检测方越来越多走 pidfd —— 它比 kill 更"现代"，
+ * 而且拿得到真正的 fd 之后还能 send_signal / poll。LinYu 拦的是
+ * send_signal 那一端（需要 pidfd_pid 从 fd 反查 pid，那个符号没导出）；
+ * 我们拦 open 这一端：一个参数、零新符号，效果一样（fd 拿不到，
+ * 后面所有 pidfd 操作都无从谈起）。 */
+long ih_pidfd_handler(const struct pt_regs *regs)
+{
+	struct pt_regs *r = (struct pt_regs *)regs;
+
+	if (!on_kill || !r || !uid_is_app())
+		return 0;
+	if (!vpid_is_ours((pid_t)r->regs[0]))
+		return 0;
+	CNT_INC(C_KILL);
+	return -ESRCH;
+}
+
+static struct ihook ih_pidfd;
+
 /* 影子页：UXN 双页，保护用户态代码页不被读内存抓到 */
 /* 影子页代码已内联到本文件末尾（见 SHADOW PAGE 段） */
 static struct ihook ih_prctl_h, ih_fill_h;
@@ -1447,6 +1471,12 @@ static int ihook_init(void)
 		if (log_hits) pr_debug(DRV ": connect hook unavailable, port probe stays open\n");
 	}
 
+	/* pidfd_open 探活：同样不计入 4/4。装不上只是少一条探活路，
+	 * 不该让整个探活层退回 kprobe。 */
+	if (ih_install(&ih_pidfd, &ih_pidfd_ptr, "__arm64_sys_pidfd_open",
+		       (void *)ih_pidfd_thunk))
+		if (log_hits) pr_debug(DRV ": pidfd_open hook unavailable\n");
+
 	/* 影子页的 prctl 入口。thunk / handler / struct ihook 三样早就写好了，
 	 * 唯独没人调用 ih_install —— 于是 prctl(0x4D794D64, 4, va, 0, 0) 一直
 	 * 落回内核原生实现、稳定返回 EINVAL（2026-12-15 实测）。
@@ -1465,7 +1495,7 @@ static int ihook_init(void)
  */
 static int ihook_exit(void)
 {
-	struct ihook *hs[7];
+	struct ihook *hs[8];
 	int bad = 0, i;
 
 	/* 六个都要还原：漏一个，模块卸载后那条补丁就跳进已释放的内存 */
@@ -1478,7 +1508,8 @@ static int ihook_exit(void)
 	 * 之后任意一次 connect 都跳野地址。而 ihook 这条路径正是唯一真跑通的
 	 * 路径，所以是必踩，不是概率问题。 */
 	hs[6] = &ih_connect;
-	for (i = 0; i < 7; i++) {
+	hs[7] = &ih_pidfd;
+	for (i = 0; i < 8; i++) {
 		struct ihook *h = hs[i];
 		u32 safe[4];
 
@@ -2229,6 +2260,7 @@ extern void ih_filldir_thunk(void);
 __asm__(
 	IH_THUNK(prctl, 5)
 	IH_THUNK_SWALLOW(filldir, 6)
+	IH_THUNK(pidfd, 9)
 );
 
 static struct kretprobe kr_stat = {

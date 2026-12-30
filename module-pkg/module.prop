@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.68
-versionCode=142
+version=7.69
+versionCode=143
 author=local
-description=v7.68 diag: 影子页多页失败诊断（只加 pr_err 日志，不改逻辑）
+description=v7.69: pidfd_open 探活（补 m06 学到的空档）+ 影子页多页诊断日志
