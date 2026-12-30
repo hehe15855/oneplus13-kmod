@@ -3,4 +3,4 @@ name=mymod
 version=7.67
 versionCode=141
 author=local
-description=v7.67: 影子页物理地址不再调 virt_to_phys（同名的厂商函数），改自算
+description=v7.67: 影子页改用 virt_to_phys 内联，不再取同名厂商符号
