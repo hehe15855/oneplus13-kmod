@@ -2,9 +2,10 @@
 /*
  * shadow_ghost.c —— VMA-less 可执行影子页
  *
- * 符号策略：apply_to_page_range / virt_to_phys 在 GKI 上没导出（ksymtab
- * 计数为 0），必须 my_lookup_name 动态取；__get_free_pages / free_pages /
- * smp_call_function / find_vma 是导出的，直接用。
+ * 符号策略：apply_to_page_range 在 GKI 上没导出（ksymtab 计数 0），必须
+ * my_lookup_name 动态取；其余（__get_free_pages / free_pages /
+ * smp_call_function / find_vma / virt_to_phys）导出的直接用，其中
+ * virt_to_phys 是 static inline，编译期展开，连符号都不需要。
  *
  * 释放顺序（这是文章里第二个坑的正解）：
  *   1. 清 PTE
@@ -29,17 +30,11 @@ typedef int  (*apply_to_page_range_fn)(struct mm_struct *mm, unsigned long addr,
 				       unsigned long size,
 				       int (*fn)(pte_t *, unsigned long, void *),
 				       void *data);
-/* 必须与内核头文件里的真实签名完全一致（返回 phys_addr_t），
- * 否则 CONFIG_CFI_CLANG 的 KCFI 间接调用检查会 brk 0x8228。 */
-typedef phys_addr_t (*virt_to_phys_fn)(const volatile void *x);
-
 static apply_to_page_range_fn p_apply_range;
-static virt_to_phys_fn       p_virt_to_phys;
 
-void ghost_set_symbols(void *apply_range, void *virt_to_phys)
+void ghost_set_symbols(void *apply_range)
 {
-	p_apply_range  = (apply_to_page_range_fn)apply_range;
-	p_virt_to_phys = (virt_to_phys_fn)virt_to_phys;
+	p_apply_range = (apply_to_page_range_fn)apply_range;
 }
 
 /* ── PTE 读写回调 ─────────────────────────────────────── */
@@ -226,7 +221,7 @@ int ghost_alloc(struct task_struct *task, unsigned long near,
 	int npages = 1 << order;
 	int i, ret = 0;
 
-	if (!task || !out || !p_apply_range || !p_virt_to_phys)
+	if (!task || !out || !p_apply_range)
 		return -EINVAL;
 	if (order < 0 || order > 4)
 		return -EINVAL;
@@ -237,7 +232,11 @@ int ghost_alloc(struct task_struct *task, unsigned long near,
 	kva = __get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
 	if (!kva)
 		return -ENOMEM;
-	pa = p_virt_to_phys((void *)kva);
+	/* virt_to_phys 是 asm/memory.h 里的 static inline，编译期直接展开，
+	 * 不依赖任何导出符号。早前用 my_lookup_name("virt_to_phys") 取到的是
+	 * 厂商驱动的同名 static 函数，算出的物理地址指向别处：PTE 装好后一执行
+	 * 就跳垃圾页（看门狗复位、无 Oops）。 */
+	pa = virt_to_phys((void *)kva);
 
 	/* 2. 目标进程 mm */
 	out->task = task;

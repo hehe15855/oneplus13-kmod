@@ -1,6 +1,6 @@
 id=mymod
 name=mymod
-version=7.66
-versionCode=140
+version=7.67
+versionCode=141
 author=local
-description=v7.66: 修 ghost_alloc 调 virt_to_phys 的 KCFI 类型不匹配（brk 0x8228）
+description=v7.67: 影子页物理地址不再调 virt_to_phys（同名的厂商函数），改自算

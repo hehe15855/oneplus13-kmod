@@ -43,9 +43,9 @@ struct ghost_page {
 	int                 installed;
 };
 
-/* 注入两个动态符号：apply_to_page_range / virt_to_phys。
- * 这两个 GKI 都没导出，必须 my_lookup_name 取到后传进来。 */
-void ghost_set_symbols(void *apply_range, void *virt_to_phys);
+/* 注入 apply_to_page_range（GKI 没导出，必须 my_lookup_name 取）。
+ * 物理地址换算不用这个入口：virt_to_phys 是内联，见 shadow_ghost.c。 */
+void ghost_set_symbols(void *apply_range);
 
 /* 分配并装上 ghost 页。near 是"想靠近哪个地址"，range 是搜索范围。 */
 int  ghost_alloc(struct task_struct *task, unsigned long near,

@@ -3513,20 +3513,16 @@ static int shadow_arm_page(unsigned long va)
 	 */
 	page = va & PAGE_MASK;
 
-	/* ghost 层的两个符号 GKI 都没导出（__ksymtab 计数 0），必须动态取：
-	 *   apply_to_page_range —— 往目标进程页表里插 PTE
-	 *   virt_to_phys        —— 把 __get_free_pages 拿到的内核地址换成物理地址
-	 * 不注入这两个指针，ghost_alloc 会一直返回 -EINVAL。 */
+	/* apply_to_page_range 没导出（__ksymtab 计数 0），只能动态取。
+	 * 物理地址直接用 virt_to_phys 内联，不需要符号。 */
 	if (!shadow_sym_ready) {
 		void *p1 = (void *)my_lookup_name("apply_to_page_range");
-		void *p2 = (void *)my_lookup_name("virt_to_phys");
 
-		if (!p1 || !p2) {
-			pr_err(DRV ": shadow: apply_to_page_range=%p virt_to_phys=%p\n",
-			       p1, p2);
+		if (!p1) {
+			pr_err(DRV ": shadow: apply_to_page_range unavailable\n");
 			return -ENOSYS;
 		}
-		ghost_set_symbols(p1, p2);
+		ghost_set_symbols(p1);
 		shadow_sym_ready = true;
 	}
 
