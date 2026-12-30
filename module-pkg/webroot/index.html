@@ -82,8 +82,8 @@ button:active{opacity:.75}
 
 <div class="card">
   <h2>实验项 · 有风险</h2>
-  <div class="row"><div class="n"><b>/proc 目录项隐藏</b><i>换 i_fop + i_op 让整个目录项消失。开机早期执行会卡开机，默认关。没事别开。</i></div>
-    <label class="sw"><input type="checkbox" id="on_hidepro"><span></span></label></div>
+  <div class="row"><div class="n"><b>/proc 目录项过滤</b><i>换 /proc 根 inode 的 <code>iterate_shared</code>，只过滤遍历结果 —— 不碰代码段、不改内核入口，实测安全。藏掉 susfs 条目和隐藏表里的 pid。<b>老方案（换 i_fop/i_op）会卡开机，已弃用</b>（对应 on_hidepro，不再给开关）；<b>这条改完要重载模块</b>。</i></div>
+    <label class="sw"><input type="checkbox" id="on_hide_proc"><span></span></label></div>
   <div class="row"><div class="n"><b>影子页（UXN）</b><i>2026-12-15 崩因已定位并修正：旧代码在「装 do_mem_abort」和「登记槽位」<b>之前</b>就把原页打成不可执行，那一瞬间任何 fault 都无处理者，直接触发 Hypervisor 看门狗。现在改成最后一步才打 UXN。目标 App 自己调：prctl(0x4D794D64, 4, 页地址, 0, 0)，须 4KB 对齐；区间用 cmd=5、页数 ≤64；返回 0 才算装上。<b>单页 2026-12-30 已在 v7.67 真机差分验证通过</b>（把原页改成 mov w0,#0x99 后调用仍返回 ghost 副本的值，全程无重启）；<b>多页（cmd=5）第 2 页起报 errno=14，还没解决</b>。开之前留好能刷回的包，第一次只 arm 一页。</i></div>
     <label class="sw"><input type="checkbox" id="on_shadow"><span></span></label></div>
   <div class="row"><div class="n"><b>inline hook 通道（ihook）</b><i>影子页要生效，光开上面那个不够 —— prctl 的入口挂在 inline hook 上，这条不开，prctl(0x4D794D64, 4, 页地址, 0, 0) 会落到内核原生实现，返回 EINVAL（参数非法），影子页等于没有入口。filldir 拦截也走这条路。<b>开了要改内核函数入口</b>（__arm64_sys_prctl / filldir64），和 SUSFS、LinYu 抢同一入口时可能装不上；装没装上，看 dmesg 里 ihook 的计数，或重新读取本页的状态。默认关，改完要重载模块。</i></div>
@@ -126,10 +126,13 @@ button:active{opacity:.75}
 <div id="msg"></div>
 
 <script>
-/* on_hide_proc / on_ihook 没有 UI 开关，但必须列在这里：
- * saveCfg 只写 KEYS 里有的键，漏掉就等于每次保存把它们从 config 删掉。
- * 而 on_hide_proc 代码默认 true（危险层），删了就变默认开。
- * 没有对应 input 时 getElementById 返回 null，会写成 0 —— 正是我们要的。 */
+/* 键表必须列全 23 个：saveCfg 先读现有 config 填 cur，再只覆盖 KEYS 里有控件的键，
+ * 键漏出 KEYS 就等于每次保存把它从 config 里抹掉。
+ * 现在有 UI 的 20 个；没 UI 的 3 个是故意的：
+ *   on_hidepro —— 老方案换 i_fop/i_op，实测卡开机，代码留着但不给开关；
+ *   on_syshide —— 默认 1（摘掉 /sys/module），不该让用户关；
+ *   on_log     —— 启动期日志门，调试用。
+ * 没有对应 input 时 getElementById 返回 null，cur[k] 保留 config 里的现有值，不会被清零。 */
 var KEYS = ["on_tcp","on_adb","on_status","on_maps","on_kill","on_attr","on_connect","on_comm_hide","on_wchan_hide","on_stat_state","on_open_trace","on_hidepro","on_shadow","log_hits","on_hide_proc","on_ihook","on_syshide","on_log"];
 var NUMKEYS = ["uid_min","protect_pid"];
 var STRKEYS = ["protect_comm","allow_uid","hide_ports"];
@@ -148,7 +151,7 @@ var DEFAULTS = {
   on_tcp:"1", on_adb:"1", on_status:"1", on_maps:"1", on_kill:"1", on_attr:"1",
   on_connect:"1", on_comm_hide:"1", on_wchan_hide:"1", on_stat_state:"1",
   on_open_trace:"0", on_hidepro:"0", on_shadow:"0", log_hits:"0",
-  on_hide_proc:"0", on_ihook:"0", on_syshide:"1", on_log:"0",
+  on_hide_proc:"1", on_ihook:"0", on_syshide:"1", on_log:"0",
   uid_min:"10000",
   protect_pid:"0",
   protect_comm:"fs19",

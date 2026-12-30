@@ -84,11 +84,13 @@ if [ -f "$CONF" ]; then
     ensure_key on_wchan_hide 1
     ensure_key on_stat_state 1
     ensure_key on_open_trace 0
-    # 这两个必须显式补 0。
-    # on_hide_proc 代码里默认是 true —— 键丢了就会打开那个 7.12 崩过的
-    # /proc 目录过滤层，开机就卡。面板 KEYS 数组曾漏了它，一保存就把它
-    # 从 config 里抹掉，后面重载就是默认 true。两处一起补。
-    ensure_key on_hide_proc 0
+    # on_hide_proc 是重写过的 iterate_shared 版：只过滤遍历结果，不碰代码段、
+    # 不改内核入口，实测安全。当年 7.12 卡开机的是**老方案** on_hidepro
+    # （换 i_fop/i_op），那条现在默认 0、面板也不给开关，代码留着不启用。
+    # 这里显式写 1，与 main.c 的默认值和面板 DEFAULTS 保持一致。
+    # 面板 KEYS 曾漏过这个键 —— 一保存就从 config 抹掉、重载后又变回代码默认值，
+    # 所以代码 / 这里 / 面板键表三处都必须有它。
+    ensure_key on_hide_proc 1
     ensure_key on_ihook 0
     ensure_key on_syshide 1
     ensure_key on_log 0
