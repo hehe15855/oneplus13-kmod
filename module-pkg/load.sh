@@ -108,6 +108,9 @@ if [ -f "$CONF" ]; then
     ensure_key allow_uid 10376,10474
     ensure_key protect_comm fs19
     ensure_key hide_ports 27042,27043,38888
+    # protect_pid 之前只有 main.c 解析、没有补键：老 config 里没这键也能跑（默认 0），
+    # 但和其余 22 个键不对称，面板存过一次之后才出现。补上，让 23 键从第一次加载就齐。
+    ensure_key protect_pid 0
     chmod 600 "$CONF" 2>/dev/null
 fi
 cfgs() {

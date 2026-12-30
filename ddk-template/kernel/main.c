@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * mymod v0.5 —— 四处运行时痕迹，一起隐藏
+ * mymod —— 把 frida / hook 在本机留下的运行期痕迹从内核侧抹掉。
  *
- * 1. maps   : vma->vm_file 临时置空 -> 那行渲染成匿名映射
- * 2. comm   : 线程名含 gum/frida 的，输出时替换成占位符
- * 3. status : TracerPid 那一行改成 0
- * 4. tcp    : 27042/27043 那行整个吞掉（seq count 回退）
+ * 24 个 hook 结构、20 个检测面，分七组：
+ *   A procfs 文本改写（7 个 kretprobe，改 seq_file 已经写好的 buf）
+ *   B 探活接管（kill / tkill / tgkill / sched_getattr → -ESRCH，
+ *     inline hook 优先，4 个各有 kprobe 兜底，两条路径共用 pid_is_target）
+ *   C 端口探测（tcp_v4_connect / tcp_v6_connect kprobe + connect inline hook）
+ *   D maps（show_map_vma：路径命中 sus 词表的映射渲染成匿名映射）
+ *   E 影子页（prctl 入口 + do_mem_abort 跳板，UXN-DBI，最多 64 页）
+ *   F /proc 目录过滤（filldir，换 /proc 根 inode 的 iterate_shared 做纯过滤）
+ *   G 侦察（do_sys_openat2，默认关）
  *
- * 全部按「谁在读」过滤：只有 uid >= uid_min 的进程才看得到假的，
- * root 和自己人读到的永远是原样 —— 否则工具自己也会瞎。
+ * 自我隐藏不走 hook：/proc/modules 与 /proc/kallsyms 的行交给 SUSFS 的
+ * hide_modules 名单，模块只负责 kobject_del 摘掉 /sys/module 目录。
  *
- * 每个 hook 有独立开关，出问题单独关，不必卸整个模块。
+ * 全部按「谁在读」过滤：只有 uid >= uid_min 的进程看到的是假值，
+ * root 和自己人读到原样 —— 否则工具自己也会瞎。
+ * 每个面有独立开关，出问题单独关，不必卸整个模块。
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -160,6 +167,17 @@ static const char *const sus_tokens[] = {
 	"linject",
 };
 
+/* 进程名匹配用的窄表。
+ *
+ * 为什么不和 sus_tokens 共用：那张表是给「映射文件路径」用的，那里越全越好
+ * —— 模块的 .so 名字里常带 magisk / zygisk / xposed / lspd。
+ * 但同一张表拿来匹配**进程名**就会误伤自己人：设备上的 LSPosed 守护进程
+ * 就叫 lspd，一旦探活被我们答成 -ESRCH，LSPosed 管理器会认为 daemon 死了。
+ * 所以进程名这一侧只留 frida/gum 的特征，加上 protect_comm 显式名单。 */
+static const char *const sus_proc[] = {
+	"frida", "gum-js", "gum_j", "gumjs", "linject",
+};
+
 /* 保护名单：进程名精确匹配（逗号分隔）。
  * 为什么需要：frida server 为了躲检测会改名（2026-12-15 起是 fs19，之前是 fs18），
  * sus_tokens 里的特征串一个都不命中，vpid_is_ours() 就认为"不是自己人"，
@@ -205,6 +223,20 @@ struct seq_state {
 	size_t old_count;
 	bool hit;
 };
+
+/* 所有 seq_show 类挂点共用一个 entry。
+ *
+ * 原来 status / tcp / unix / comm / wchan / stat 各写了一份一模一样的
+ * entry 函数（六个字不差），只是名字不同。这里收敛成一份，
+ * 各面的差异全在 ret_handler 里。 */
+static int seq_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct seq_state *s = (struct seq_state *)ri->data;
+
+	s->m = (struct seq_file *)regs->regs[0];
+	s->old_count = s->m ? s->m->count : 0;
+	return 0;
+}
 
 struct saved_ctx {
 	struct vm_area_struct *vma;
@@ -313,6 +345,17 @@ static bool has_token(const char *s, size_t len, const char *t, size_t tl)
 	return false;
 }
 
+/* 进程名专用的 sus 匹配（窄表，见 sus_proc 上面的说明）。 */
+static bool has_proc_sus(const char *s, size_t len)
+{
+	int i;
+
+	for (i = 0; i < (int)ARRAY_SIZE(sus_proc); i++)
+		if (has_token(s, len, sus_proc[i], strlen(sus_proc[i])))
+			return true;
+	return false;
+}
+
 /* 这一行里有没有我们藏起来的端口（hex 形态） */
 static bool line_has_hidden_port(const char *s, size_t len)
 {
@@ -406,15 +449,6 @@ static void __maybe_unused maps_post(struct kprobe *p, struct pt_regs *regs, uns
 /* ---------- 3. status: TracerPid ---------- */
 static const char *const tracer_key = "TracerPid:";
 
-static int status_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_state *s = (struct seq_state *)ri->data;
-
-	s->m = (struct seq_file *)regs->regs[0];
-	s->old_count = s->m ? s->m->count : 0;
-	return 0;
-}
-
 static int status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct seq_state *s = (struct seq_state *)ri->data;
@@ -447,15 +481,6 @@ static int status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 
 /* ---------- 4. tcp: 吞掉 27042/27043 ---------- */
-static int tcp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_state *s = (struct seq_state *)ri->data;
-
-	s->m = (struct seq_file *)regs->regs[0];
-	s->old_count = s->m ? s->m->count : 0;
-	return 0;
-}
-
 /* 函数已返回：m->count 里已经写进这次那一行，从末尾往回找行首截掉 */
 static int tcp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -629,11 +654,29 @@ static bool vpid_is_ours(pid_t nr)
 	t = pid_task(p, PIDTYPE_PID);
 	if (t) {
 		read_comm(t, comm);
-		hit = has_sus(comm, strlen(comm)) || comm_in_list(comm, protect_comm);
+		hit = has_proc_sus(comm, strlen(comm)) || comm_in_list(comm, protect_comm);
 	}
 	rcu_read_unlock();
 	put_pid(p);
 	return hit;
+}
+
+/* 探活目标判定 —— kprobe 与 inline hook 两条路径共用。
+ *
+ * protect_pid 精确命中优先（老配置继续有效），否则按进程名兜底。
+ * 之前 kprobe 那三条只认 protect_pid，protect_pid=0 时整组静默失效，
+ * 而 inline 那条按名字匹配 —— ihook 一旦装不上退回 kprobe，探活就悄悄没了，
+ * 还不报错。统一到这里，两边行为一致。
+ *
+ * 会被 kprobe pre_handler 调用：只做 find_get_pid（原子）+ rcu_read_lock
+ * + 读 comm，不睡眠、不拿 mutex。 */
+static bool pid_is_target(pid_t pid)
+{
+	if (pid <= 0)
+		return false;
+	if (protect_pid > 0 && pid == protect_pid)
+		return true;
+	return vpid_is_ours(pid);
 }
 
 /* kill(pid, sig)：参数在用户 pt_regs 里，x0=pid x1=sig */
@@ -641,18 +684,20 @@ static int kill_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
-	/* 三重门控，顺序按代价从低到高：
+	/* 门控顺序按代价从低到高：
 	 *   uid —— 系统进程（uid < uid_min）在这里就出去，绝不波及开机流程
-	 *   pid —— 只认我们那一个目标
 	 *   sig —— 只拦 kill -0（探活），别的信号照常走，免得影响正常功能
+	 *   pid —— 交给 pid_is_target()，与 inline hook 路径同一套判定
 	 * 过了这三关才碰寄存器。 */
-	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
+	if (!on_kill || !r || !uid_is_app())
 		return 0;
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
-	if ((pid_t)r->regs[0] != protect_pid)
-		return 0;
+	/* sig 判断放前面：它最便宜，能挡掉绝大多数非探活调用，
+	 * 不必为它们去 find_get_pid。 */
 	if ((int)r->regs[1] != 0)
+		return 0;
+	if (!pid_is_target((pid_t)r->regs[0]))
 		return 0;
 
 	CNT_INC(C_KILL);
@@ -666,13 +711,15 @@ static int tkill_pre(struct kprobe *p, struct pt_regs *regs)
 	struct pt_regs *r = (struct pt_regs *)regs->regs[0];
 
 	/* tkill(pid, sig)：参数位置与 kill 相同 */
-	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
+	if (!on_kill || !r || !uid_is_app())
 		return 0;
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
-	if ((pid_t)r->regs[0] != protect_pid)
-		return 0;
+	/* sig 判断放前面：它最便宜，能挡掉绝大多数非探活调用，
+	 * 不必为它们去 find_get_pid。 */
 	if ((int)r->regs[1] != 0)
+		return 0;
+	if (!pid_is_target((pid_t)r->regs[0]))
 		return 0;
 
 	CNT_INC(C_TKILL);
@@ -687,13 +734,13 @@ static int tgkill_pre(struct kprobe *p, struct pt_regs *regs)
 
 	/* tgkill(tgid, pid, sig)：pid 在**第二个**位置，sig 在第三个。
 	 * 这里写错一个下标就会拦错进程，所以单独写注释钉住。 */
-	if (!on_kill || protect_pid <= 0 || !r || !uid_is_app())
+	if (!on_kill || !r || !uid_is_app())
 		return 0;
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
-	if ((pid_t)r->regs[1] != protect_pid)
-		return 0;
 	if ((int)r->regs[2] != 0)
+		return 0;
+	if (!pid_is_target((pid_t)r->regs[1]))
 		return 0;
 
 	CNT_INC(C_TGKILL);
@@ -708,11 +755,11 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
 
 	/* sched_getattr(pid, uattr, size, flags)：只看第一个参数。
 	 * 这里不需要判 sig —— 读属性本来就没有信号。 */
-	if (!on_attr || protect_pid <= 0 || !r || !uid_is_app())
+	if (!on_attr || !r || !uid_is_app())
 		return 0;
 	if ((unsigned long)r < 0xffff000000000000UL)
 		return 0;
-	if ((pid_t)r->regs[0] != protect_pid)
+	if (!pid_is_target((pid_t)r->regs[0]))
 		return 0;
 
 	CNT_INC(C_ATTR);
@@ -728,7 +775,7 @@ static int attr_pre(struct kprobe *p, struct pt_regs *regs)
  */
 
 /*
- * 六个跳板形状相同，只有 handler 名不同，用宏生成。
+ * 八个跳板形状相同，只有 handler 名不同，用宏生成。
  * 每个 thunk 用自己的数字标签（1f 只认最近的 1:），避免互相串。
  * 约定：handler 返回 0 -> 走原函数；非 0 -> 直接把该值返回给调用方。
  */
@@ -1315,58 +1362,58 @@ long ih_connect_handler(const struct pt_regs *regs)
 	return 0;
 }
 
-long ih_kill_handler(const struct pt_regs *regs)
+/* inline 侧的四条探活，判定与 kprobe 侧共用 pid_is_target()。
+ *
+ * 返回 0 = 放行（thunk 会 br 回跳板跑原函数）；返回负值 = 直接交给调用方。
+ * sig_idx = -1 表示该 syscall 没有 sig 参数（sched_getattr）。 */
+static long ih_probe_common(const struct pt_regs *regs, bool on, int pid_idx, int sig_idx)
 {
 	struct pt_regs *r = (struct pt_regs *)regs;
 
-	if (!on_kill || !r || !uid_is_app())
+	if (!on || !r || !uid_is_app())
 		return 0;
-	if ((long)r->regs[1] != 0)
+	if (sig_idx >= 0 && (int)r->regs[sig_idx] != 0)
 		return 0;
-	if (!vpid_is_ours((pid_t)r->regs[0]))
+	if (!pid_is_target((pid_t)r->regs[pid_idx]))
 		return 0;
-	CNT_INC(C_KILL);
 	return -ESRCH;
+}
+
+long ih_kill_handler(const struct pt_regs *regs)
+{
+	long rc = ih_probe_common(regs, on_kill, 0, 1);
+
+	if (rc)
+		CNT_INC(C_KILL);
+	return rc;
 }
 
 long ih_tkill_handler(const struct pt_regs *regs)
 {
-	struct pt_regs *r = (struct pt_regs *)regs;
+	long rc = ih_probe_common(regs, on_kill, 0, 1);
 
-	if (!on_kill || !r || !uid_is_app())
-		return 0;
-	if ((long)r->regs[1] != 0)
-		return 0;
-	if (!vpid_is_ours((pid_t)r->regs[0]))
-		return 0;
-	CNT_INC(C_KILL);
-	return -ESRCH;
+	if (rc)
+		CNT_INC(C_TKILL);
+	return rc;
 }
 
 long ih_tgkill_handler(const struct pt_regs *regs)
 {
-	struct pt_regs *r = (struct pt_regs *)regs;
+	/* tgkill(tgid, tid, sig)：pid 在第二个位置，写错下标会拦错进程 */
+	long rc = ih_probe_common(regs, on_kill, 1, 2);
 
-	if (!on_kill || !r || !uid_is_app())
-		return 0;
-	if ((long)r->regs[2] != 0)
-		return 0;
-	if (!vpid_is_ours((pid_t)r->regs[1]))
-		return 0;
-	CNT_INC(C_KILL);
-	return -ESRCH;
+	if (rc)
+		CNT_INC(C_TGKILL);
+	return rc;
 }
 
 long ih_attr_handler(const struct pt_regs *regs)
 {
-	struct pt_regs *r = (struct pt_regs *)regs;
+	long rc = ih_probe_common(regs, on_attr, 0, -1);
 
-	if (!on_attr || !r || !uid_is_app())
-		return 0;
-	if (!vpid_is_ours((pid_t)r->regs[0]))
-		return 0;
-	CNT_INC(C_ATTR);
-	return -ESRCH;
+	if (rc)
+		CNT_INC(C_ATTR);
+	return rc;
 }
 
 static struct ihook ih_kill, ih_tkill, ih_tgkill, ih_attr, ih_connect;
@@ -1468,7 +1515,7 @@ static int ihook_exit(void)
 	struct ihook *hs[7];
 	int bad = 0, i;
 
-	/* 六个都要还原：漏一个，模块卸载后那条补丁就跳进已释放的内存 */
+	/* 七个都要还原：漏一个，模块卸载后那条补丁就跳进已释放的内存 */
 	hs[0] = &ih_attr;   hs[1] = &ih_tgkill; hs[2] = &ih_tkill;
 	hs[3] = &ih_kill;   hs[4] = &ih_prctl_h; hs[5] = &ih_fill_h;
 	/* 【v7.51 P0】ih_connect 原来不在这个列表里，本该兜底的
@@ -1562,15 +1609,6 @@ static int ihook_exit(void)
  * adbd 的 socket（抽象名 @adb，或文件 socket /dev/socket/adbd）。
  * 属性那条路（init.svc.adbd / ro.debuggable）在内核碰不到，那是 userspace。
  */
-static int unix_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_state *s = (struct seq_state *)ri->data;
-
-	s->m = (struct seq_file *)regs->regs[0];
-	s->old_count = s->m ? s->m->count : 0;
-	return 0;
-}
-
 static int unix_post_common(struct seq_file *m, size_t start, size_t len)
 {
 	/* has_sus 那张表里本来就有 frida / gum-js，用它顺手盖住
@@ -1607,7 +1645,7 @@ static int unix_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 static struct kretprobe kr_unix = {
 	.kp.symbol_name = "unix_seq_show",
-	.entry_handler = unix_entry,
+	.entry_handler = seq_entry,
 	.handler = unix_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 128,
@@ -2160,11 +2198,21 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 	if (uid_is_app())
 		return -EPERM;
 
+	/* thunk 的约定：返回 1 = 「已处理且成功」，它会翻成 0 交给用户态；
+	 * 返回 0 = 「放行」，落回原生 prctl 拿 EINVAL。
+	 * 这里四个 case 原来都是直接返回 m_xxx() 的 0 —— 数据写进去了，
+	 * 用户态却拿到 -1，按返回值判断会误判成失败。成功一律翻成 1。 */
 	switch (cmd) {
-	case MC_STATUS:
-		return m_status(arg3);
-	case MC_SWITCH:
-		return m_switch(arg3);
+	case MC_STATUS: {
+		long rc = m_status(arg3);
+
+		return rc ? rc : 1;
+	}
+	case MC_SWITCH: {
+		long rc = m_switch(arg3);
+
+		return rc ? rc : 1;
+	}
 	case MC_HIDEPID:
 		{
 			unsigned long fl;
@@ -2178,7 +2226,7 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 			else
 				hide_pids[hide_pid_cnt++] = (pid_t)arg3;
 			spin_unlock_irqrestore(&hide_lock, fl);
-			return ret;
+			return ret ? ret : 1;
 		}
 	case MC_TRACE_PID:
 		/* opentrace 只跟踪一个进程：arg3=0 跟踪调用者自己，1=取消。
@@ -2189,7 +2237,7 @@ long __maybe_unused ih_prctl_handler(const struct pt_regs *regs)
 		trace_tgid = arg3 ? 0 : current->tgid;
 		trace_window = 0;
 		trace_budget = 0;
-		return 0;
+		return 1;
 	default:
 		return -EINVAL;
 	}
@@ -2233,7 +2281,7 @@ __asm__(
 
 static struct kretprobe kr_stat = {
 	.kp.symbol_name = "proc_pid_status",
-	.entry_handler = status_entry,
+	.entry_handler = seq_entry,
 	.handler = status_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 128,
@@ -2256,15 +2304,6 @@ static bool on_comm_hide __read_mostly = true;
 static const char *const frida_comm[] = {
 	"gmain", "gdbus", "gum-js-loop", "pool-frida",
 };
-
-static int comm_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_state *s = (struct seq_state *)ri->data;
-
-	s->m = (struct seq_file *)regs->regs[0];
-	s->old_count = s->m ? s->m->count : 0;
-	return 0;
-}
 
 static int comm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -2309,7 +2348,7 @@ static int comm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 static struct kretprobe kr_comm = {
 	.kp.symbol_name = "comm_show",
-	.entry_handler = comm_entry,
+	.entry_handler = seq_entry,
 	.handler = comm_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 64,
@@ -2326,15 +2365,6 @@ static struct kretprobe kr_comm = {
  * 两个都用 kretprobe 改 seq_file 输出，和 comm_show 一模一样的套路。
  */
 static bool on_wchan_hide __read_mostly = true;
-
-static int wchan_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_state *s = (struct seq_state *)ri->data;
-
-	s->m = (struct seq_file *)regs->regs[0];
-	s->old_count = s->m ? s->m->count : 0;
-	return 0;
-}
 
 static int wchan_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -2366,22 +2396,13 @@ static int wchan_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 static struct kretprobe kr_wchan = {
 	.kp.symbol_name = "proc_pid_wchan",
-	.entry_handler = wchan_entry,
+	.entry_handler = seq_entry,
 	.handler = wchan_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 64,
 };
 
 static bool on_stat_state_hide = true;
-
-static int stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_state *s = (struct seq_state *)ri->data;
-
-	s->m = (struct seq_file *)regs->regs[0];
-	s->old_count = s->m ? s->m->count : 0;
-	return 0;
-}
 
 /* stat 第 3 字段：最后一个 ')' 后面是 " X "，X 是状态字符。
  * comm 里可能含 ')'，所以从后往前找。T/t = stopped/tracing，改成 S = sleeping。 */
@@ -2421,7 +2442,7 @@ static int stat_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 static struct kretprobe kr_statstate = {
 	.kp.symbol_name = "do_task_stat",
-	.entry_handler = stat_entry,
+	.entry_handler = seq_entry,
 	.handler = stat_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 128,
@@ -2515,14 +2536,14 @@ static struct kprobe kp_openat = {
 
 static struct kretprobe kr_tcp = {
 	.kp.symbol_name = "tcp4_seq_show",
-	.entry_handler = tcp_entry,
+	.entry_handler = seq_entry,
 	.handler = tcp_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 128,
 };
 static struct kretprobe kr_tcp6 = {
 	.kp.symbol_name = "tcp6_seq_show",
-	.entry_handler = tcp_entry,
+	.entry_handler = seq_entry,
 	.handler = tcp_ret,
 	.data_size = sizeof(struct seq_state),
 	.maxactive = 128,
@@ -2856,10 +2877,10 @@ static int __init mymod_init(void)
 		return -ENODEV;
 	}
 
-	/* 改 buf 层的五个挂点，开关关了就不注册。
+	/* 改 buf 层的七个 kretprobe，开关关了就不注册。
 	 *
 	 * 原来是无条件 arm()，handler 进去看开关再 return 0 —— 功能上等价，
-	 * 但那五个 kprobe 会实实在在挂在 tcp4_seq_show / unix_seq_show 上，
+	 * 但那几个挂点会实实在在挂在 tcp4_seq_show / unix_seq_show 上，
 	 * 挂载 debugfs 后 /sys/kernel/debug/kprobes/list 里一条条列得清清楚楚。
 	 * 现在开关为 false 就一个都不注册，列表是空的。
 	 */
@@ -3316,7 +3337,7 @@ struct shadow_slot {
 static struct shadow_slot shadow;
 
 /* UXN-DBI 状态：ghost 页 + 重编译结果 */
-/* 多页：最多同时保护 16 页（照文章 UXN_HOOK_MAX 的规模）。
+/* 多页：最多同时保护 64 页（SHADOW_MAX_PAGES，见下方常量区）。
  * 每个槽位各自持有一套 ghost 页 + DBI 状态 + 原页缓冲，
  * ih_abort_handler 逐个槽位比对地址，第一个命中的生效。
  * SHADOW_MAX_PAGES 定义在 prctl 常量区（那边先用）。 */
